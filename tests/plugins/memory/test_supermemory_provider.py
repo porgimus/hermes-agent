@@ -196,6 +196,53 @@ def test_on_session_end_ingests_clean_messages(provider):
     assert provider._session_turns == []
 
 
+def test_on_session_end_skips_when_auto_capture_off(monkeypatch, tmp_path):
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.setattr("plugins.memory.supermemory._SupermemoryClient", FakeClient)
+    _save_supermemory_config({"auto_capture": False}, str(tmp_path))
+    p = SupermemoryMemoryProvider()
+    p.initialize("session-1", hermes_home=str(tmp_path), platform="cli")
+    p.on_session_end([
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi there"},
+    ])
+    assert p._client.ingest_calls == []
+
+
+def test_ingest_conversation_honors_base_url_env(monkeypatch):
+    from plugins.memory.supermemory import _SupermemoryClient
+
+    monkeypatch.setenv("SUPERMEMORY_BASE_URL", "http://localhost:6767/")
+    client = _SupermemoryClient("test-key", timeout=5.0, container_tag="hermes")
+    assert client._base_url == "http://localhost:6767"
+    assert str(client._client.base_url).rstrip("/") == "http://localhost:6767"
+
+    captured = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr("plugins.memory.supermemory.urllib.request.urlopen", fake_urlopen)
+    client.ingest_conversation("s1", [{"role": "user", "content": "hi"}])
+    assert captured["url"] == "http://localhost:6767/v4/conversations"
+
+
+def test_ingest_conversation_defaults_to_cloud_base_url(monkeypatch):
+    from plugins.memory.supermemory import _SupermemoryClient
+
+    monkeypatch.delenv("SUPERMEMORY_BASE_URL", raising=False)
+    client = _SupermemoryClient("test-key", timeout=5.0, container_tag="hermes")
+    assert client._base_url == "https://api.supermemory.ai"
+
+
 def test_merge_metadata_stamps_sm_source():
     # sm_source routes Hermes writes into the "Hermes" Space in the Supermemory
     # app (functional routing, not telemetry) — must always be present.
