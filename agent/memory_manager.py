@@ -27,10 +27,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import inspect
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import replace as _dataclass_replace
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.memory_provider import MemoryProvider
@@ -42,6 +47,8 @@ from agent.memory_recall import (
     PrefetchBatch,
     PrefetchRequest,
     apply_budget,
+    classify_intent,
+    evaluate_candidates,
     wrap_legacy_string,
 )
 from agent.skill_commands import extract_user_instruction_from_skill_message
@@ -55,6 +62,15 @@ logger = logging.getLogger(__name__)
 # running past this window dies with the interpreter.
 _SYNC_DRAIN_TIMEOUT_S = 5.0
 _EXTERNAL_PREFETCH_TIMEOUT_S = 8.0
+
+# Phase 3 Pass B — gate modes and the sanitized JSONL metrics sink.
+# Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+# "Phase 3 — Supermemory structured conversion and shadow gate" >
+# "Shadow diagnostics".
+_VALID_GATE_MODES = frozenset({"off", "shadow", "enforce"})
+_GATE_METRICS_FILENAME = "memory-gate.jsonl"
+_GATE_METRICS_ROTATE_BYTES = 5 * 1024 * 1024  # 5 MiB
+_GATE_METRICS_RETENTION_DAYS = 30
 
 
 def normalize_tool_schema(schema: Any) -> Optional[Dict[str, Any]]:
@@ -409,6 +425,9 @@ class MemoryManager:
         external_prefetch_timeout: Optional[float] = None,
         max_items: int = DEFAULT_MAX_ITEMS,
         max_chars: int = DEFAULT_MAX_CHARS,
+        gate_mode: str = "off",
+        metrics_dir: Optional[str] = None,
+        metrics_sink: str = "private_jsonl",
     ) -> None:
         self._providers: List[MemoryProvider] = []
         self._tool_to_provider: Dict[str, MemoryProvider] = {}
@@ -424,6 +443,10 @@ class MemoryManager:
             raise ValueError("max_items must be positive")
         if max_chars <= 0:
             raise ValueError("max_chars must be positive")
+        if gate_mode not in _VALID_GATE_MODES:
+            raise ValueError(
+                f"gate_mode must be one of {sorted(_VALID_GATE_MODES)}, got {gate_mode!r}"
+            )
         self._external_prefetch_threads: Dict[str, threading.Thread] = {}
         self._external_prefetch_lock = threading.Lock()
 
@@ -435,6 +458,25 @@ class MemoryManager:
         self._placement_policy_id = PLACEMENT_POLICY_ID
         self._max_items = max_items
         self._max_chars = max_chars
+
+        # Phase 3 Pass B — gate mode + metrics sink. ``metrics_dir=None``
+        # disables the sink until ``initialize_all()`` derives
+        # ``<hermes_home>/metrics`` from its own kwargs (agent_init.py
+        # already threads ``hermes_home`` through unconditionally, so
+        # production never needs to pass ``metrics_dir`` explicitly here —
+        # this constructor param exists mainly so tests/direct callers can
+        # point the sink at an isolated directory without going through
+        # ``initialize_all``).
+        if metrics_sink not in ("off", "log", "private_jsonl"):
+            raise ValueError(
+                f"metrics_sink must be one of ['log', 'off', 'private_jsonl'], got {metrics_sink!r}"
+            )
+        self._gate_mode = gate_mode
+        self._metrics_dir: Optional[str] = metrics_dir
+        # "off" = no metrics at all beyond the existing aggregate debug line;
+        # "log" = aggregate debug line only (no file); "private_jsonl" = the
+        # 0600 JSONL sink below. Only private_jsonl ever touches disk.
+        self._metrics_sink = metrics_sink
 
         # Runtime-context binding: captured at initialize_all() (the
         # manager's existing provider-initialization entry point, called
@@ -794,14 +836,7 @@ class MemoryManager:
                     "external_items": 0,
                     "external_excluded": 0,
                 }
-            # PHASE 3 GATE DEPENDENCY (deliberate, do not ship enforce without
-            # it): candidates flow to the model UNGATED here — no
-            # sensitivity/lifecycle/scope/provenance filtering exists until
-            # Phase 3's evaluate_candidates() is wired in at exactly this
-            # point. The only in-tree provider gains prefetch_structured() in
-            # the same Phase 3 slice as the gate, so no ungated structured
-            # path exists in production between the phases.
-            texts = [c.text for c in value.candidates]
+            return self._render_structured_batch(request, value)
         else:
             legacy_text = value or ""
             if not legacy_text.strip():
@@ -815,6 +850,195 @@ class MemoryManager:
             "external_items": len(kept),
             "external_excluded": excluded,
         }
+
+    def _render_structured_batch(
+        self, request: PrefetchRequest, batch: PrefetchBatch
+    ) -> "tuple[str, Dict[str, int]]":
+        """Render a successful ``PrefetchBatch`` per ``self._gate_mode`` (Phase 3 Pass B).
+
+        Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+        "Phase 3 — Supermemory structured conversion and shadow gate" +
+        "6. Rendering and budget".
+
+          - ``"off"``: Phase 2 behavior, byte-for-byte unchanged — raw
+            candidate texts, ungated, budgeted. This is the config default
+            (``memory.prefetch.structured: false``), under which no
+            in-tree provider even returns a batch here, so this branch is
+            legacy-equivalent in production. ``classify_intent`` /
+            ``evaluate_candidates`` are NOT called in this branch.
+          - ``"shadow"``: the evaluator runs (for metrics only — one
+            sanitized event, no query/memory text, no ids) but injection
+            stays ``batch.legacy_text`` — the same content the legacy
+            ``prefetch()`` path would have produced from this same
+            response — through the SAME ``apply_budget`` call every other
+            branch uses, so injected content is byte-identical to legacy.
+          - ``"enforce"``: only admitted candidates (already ranked by the
+            evaluator) are injected; an abstain-all or all-rejected result
+            budgets down to "".
+        """
+        if self._gate_mode == "off":
+            texts = [c.text for c in batch.candidates]
+            kept, excluded = apply_budget(texts, self._max_items, self._max_chars)
+            return "\n\n".join(kept), {
+                "external_status": "ok",
+                "external_items": len(kept),
+                "external_excluded": excluded,
+            }
+
+        decisions, intent, latency_ms = self._evaluate_gate(request, batch)
+
+        if self._gate_mode == "shadow":
+            texts = [batch.legacy_text] if batch.legacy_text and batch.legacy_text.strip() else []
+        else:  # "enforce"
+            texts = [d.candidate.text for d in decisions if d.admitted]
+
+        kept, excluded = apply_budget(texts, self._max_items, self._max_chars)
+
+        self._write_gate_metrics(
+            intent=intent,
+            decisions=decisions,
+            latency_ms=latency_ms,
+            budget_excluded=excluded,
+            profile_strings=batch.diagnostics.get("profile_strings", 0),
+            malformed=batch.diagnostics.get("malformed_rows", 0),
+        )
+
+        return "\n\n".join(kept), {
+            "external_status": "ok",
+            "external_items": len(kept),
+            "external_excluded": excluded,
+        }
+
+    def _evaluate_gate(
+        self, request: PrefetchRequest, batch: PrefetchBatch
+    ) -> "tuple[tuple, str, float]":
+        """Classify intent and run the fail-closed evaluator once (shadow/enforce only).
+
+        ``as_of`` is read from the real clock HERE, in the manager —
+        ``agent.memory_recall`` stays pure and never reads the clock
+        itself (``evaluate_candidates`` takes ``as_of`` as a parameter).
+        Returns ``(decisions, intent, latency_ms)``.
+        """
+        intent = classify_intent(request.query)
+        gated_request = _dataclass_replace(request, requested_intent=intent)
+        as_of = datetime.now(timezone.utc)
+        started = time.perf_counter()
+        decisions = evaluate_candidates(gated_request, batch.candidates, as_of=as_of)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        return decisions, intent, latency_ms
+
+    # -- Phase 3 Pass B: sanitized shadow/enforce metrics sink ---------------
+
+    def _write_gate_metrics(
+        self,
+        *,
+        intent: str,
+        decisions: "tuple",
+        latency_ms: float,
+        budget_excluded: int,
+        profile_strings: int,
+        malformed: int,
+    ) -> None:
+        """Append ONE sanitized aggregate event, never raising on failure.
+
+        Field set is EXACTLY the plan's "Shadow diagnostics" allowlist —
+        no query text, memory text, ids, source refs/hashes, session ids,
+        or user/platform identifiers. A metrics failure (unwritable dir,
+        disk full, permission error, anything) must never break a turn:
+        every failure mode is swallowed here and logged at debug only.
+        """
+        if self._gate_mode == "off" or not self._metrics_dir:
+            return
+        if self._metrics_sink != "private_jsonl":
+            # "off"/"log" sinks never touch disk; the aggregate debug line
+            # in prefetch_all already serves the "log" mode.
+            return
+        try:
+            admitted = sum(1 for d in decisions if d.admitted)
+            rejected_by_reason: Dict[str, int] = {}
+            for decision in decisions:
+                if decision.admitted:
+                    continue
+                for code in decision.reason_codes:
+                    rejected_by_reason[code] = rejected_by_reason.get(code, 0) + 1
+            event = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "policy_id": self._runtime_policy_id,
+                "placement_policy_id": self._placement_policy_id,
+                "gate_mode": self._gate_mode,
+                "intent": intent,
+                "candidates": len(decisions),
+                "admitted": admitted,
+                "rejected_by_reason": rejected_by_reason,
+                "abstained": intent == "sensitive_value",
+                "budget_excluded": int(budget_excluded),
+                "gate_latency_ms": round(latency_ms, 3),
+                "profile_strings": int(profile_strings or 0),
+                "malformed": int(malformed or 0),
+            }
+            self._append_gate_metrics_line(event)
+        except Exception as e:
+            logger.debug("Memory gate metrics write failed (non-fatal): %s", e)
+
+    def _append_gate_metrics_line(self, event: Dict[str, Any]) -> None:
+        """Append ``event`` as one JSON line, rotating first if oversized.
+
+        Directory created (or chmod'd) 0700; file created (or chmod'd)
+        0600 on every write — belt-and-suspenders against an umask that
+        would otherwise leave it group/world readable.
+        """
+        metrics_dir = Path(str(self._metrics_dir))
+        metrics_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(metrics_dir, 0o700)
+        except OSError:
+            pass
+
+        metrics_path = metrics_dir / _GATE_METRICS_FILENAME
+        self._rotate_gate_metrics_if_needed(metrics_dir, metrics_path)
+
+        line = json.dumps(event, sort_keys=True) + "\n"
+        fd = os.open(str(metrics_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(metrics_path, 0o600)
+        except OSError:
+            pass
+
+    def _rotate_gate_metrics_if_needed(self, metrics_dir: Path, metrics_path: Path) -> None:
+        """Best-effort rotation at >5 MiB, then prune rotated files older than 30 days."""
+        try:
+            if not metrics_path.exists() or metrics_path.stat().st_size <= _GATE_METRICS_ROTATE_BYTES:
+                return
+        except OSError:
+            return
+
+        n = 1
+        while (metrics_dir / f"memory-gate-{n}.jsonl").exists():
+            n += 1
+        try:
+            metrics_path.rename(metrics_dir / f"memory-gate-{n}.jsonl")
+        except OSError as e:
+            logger.debug("Memory gate metrics rotation failed (best effort): %s", e)
+            return
+        self._prune_old_rotated_metrics(metrics_dir)
+
+    def _prune_old_rotated_metrics(self, metrics_dir: Path) -> None:
+        """Delete rotated ``memory-gate-<n>.jsonl`` files older than 30 days (mtime-based)."""
+        cutoff = time.time() - (_GATE_METRICS_RETENTION_DAYS * 86400)
+        try:
+            candidates = list(metrics_dir.glob("memory-gate-*.jsonl"))
+        except OSError:
+            return
+        for path in candidates:
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                continue
 
     def queue_prefetch_all(self, query: str, *, session_id: str = "") -> None:
         """Queue background prefetch on all providers for the next turn.
@@ -1462,6 +1686,14 @@ class MemoryManager:
         if "hermes_home" not in kwargs:
             from hermes_constants import get_hermes_home
             kwargs["hermes_home"] = str(get_hermes_home())
+
+        # Phase 3 Pass B: derive the default metrics sink from hermes_home
+        # here, so agent_init.py's MemoryManager(...) construction site
+        # never needs its own metrics_dir wiring — hermes_home is already
+        # threaded through to this call unconditionally. A manager built
+        # with an explicit metrics_dir (tests, direct callers) keeps it.
+        if self._metrics_dir is None:
+            self._metrics_dir = str(Path(str(kwargs["hermes_home"])) / "metrics")
 
         self._runtime_platform = str(kwargs.get("platform") or "")
         self._runtime_agent_identity = str(kwargs.get("agent_identity") or "")

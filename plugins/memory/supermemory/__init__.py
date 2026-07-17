@@ -34,6 +34,10 @@ _DEFAULT_API_TIMEOUT = 5.0
 _MIN_CAPTURE_LENGTH = 10
 _MAX_ENTITY_CONTEXT_LENGTH = 1500
 _DEFAULT_BASE_URL = "https://api.supermemory.ai"
+_DEFAULT_TOOLS_MODE = "legacy"
+_VALID_TOOLS_MODES = ("legacy", "off")
+_DEFAULT_PROFILE_MODE = "preferences_only"
+_VALID_PROFILE_MODES = ("legacy", "preferences_only", "off")
 _API_KEY_URL = "http://app.supermemory.ai/integrations?connect=hermes"
 _CLOUD_HOST = urllib.parse.urlsplit(_DEFAULT_BASE_URL).hostname or "api.supermemory.ai"
 _LOOPBACK_LITERAL_HOSTNAMES = {"localhost"}
@@ -202,6 +206,14 @@ def _default_config() -> dict:
         "enable_custom_container_tags": False,
         "custom_containers": [],
         "custom_container_instructions": "",
+        # Phase 3 Pass B — provider-local tools_mode (plan §Phase 3 task 6):
+        # "legacy" keeps supermemory_store/search/forget/profile exposed as
+        # model-facing tools (pre-gate compatibility); "off" hides them
+        # entirely (get_tool_schemas() -> [], handle_tool_call() -> error).
+        # This is a DIFFERENT setting from hermes_cli config.py's
+        # memory.tools_mode (config.yaml, deploy-wide) — see the Phase 3B
+        # report for why the two are intentionally not wired together yet.
+        "tools_mode": _DEFAULT_TOOLS_MODE,
     }
 
 
@@ -273,6 +285,9 @@ def _load_supermemory_config(hermes_home: str) -> dict:
     else:
         config["custom_containers"] = []
     config["custom_container_instructions"] = str(config.get("custom_container_instructions", "")).strip()
+
+    raw_tools_mode = str(config.get("tools_mode", _DEFAULT_TOOLS_MODE)).strip().lower()
+    config["tools_mode"] = raw_tools_mode if raw_tools_mode in _VALID_TOOLS_MODES else _DEFAULT_TOOLS_MODE
 
     return config
 
@@ -734,6 +749,10 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._custom_container_instructions = ""
         self._allowed_containers: List[str] = []
         self._session_turns: List[Dict[str, str]] = []
+        # Phase 3 Pass B — structured prefetch ABI.
+        self._tools_mode = _DEFAULT_TOOLS_MODE
+        self._structured_enabled = False
+        self._profile_mode = _DEFAULT_PROFILE_MODE
 
     @property
     def name(self) -> str:
@@ -844,6 +863,25 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._custom_containers = self._config["custom_containers"]
         self._custom_container_instructions = self._config["custom_container_instructions"]
         self._allowed_containers = [self._container_tag] + list(self._custom_containers)
+        self._tools_mode = self._config["tools_mode"]
+        # Cross-wire with deploy-wide memory.tools_mode (config.yaml),
+        # threaded through initialize kwargs by agent_init: most
+        # restrictive wins, so the config-validation rule "enforce
+        # requires tools_mode off" is mechanically meaningful — either
+        # setting turning tools off actually turns them off.
+        if str(kwargs.get("tools_mode", "")).strip().lower() == "off":
+            self._tools_mode = "off"
+
+        # Phase 3 Pass B — structured prefetch ABI, threaded from
+        # memory.prefetch.{structured,profile_mode} (config.yaml) via
+        # agent_init.py's MemoryManager.initialize_all(**_init_kwargs) ->
+        # provider.initialize(**kwargs). Config-gated: prefetch_structured()
+        # returns None (legacy path) whenever structured_prefetch is falsy.
+        self._structured_enabled = bool(kwargs.get("structured_prefetch", False))
+        _raw_profile_mode = str(kwargs.get("profile_mode") or _DEFAULT_PROFILE_MODE).strip().lower()
+        self._profile_mode = (
+            _raw_profile_mode if _raw_profile_mode in _VALID_PROFILE_MODES else _DEFAULT_PROFILE_MODE
+        )
 
         self._session_turns = []
 
@@ -903,6 +941,153 @@ class SupermemoryMemoryProvider(MemoryProvider):
         except Exception:
             logger.debug("Supermemory prefetch failed", exc_info=True)
             return ""
+
+    def prefetch_structured(self, request: "Any") -> "Optional[Any]":
+        """Structured (typed) prefetch — Phase 3 Pass B.
+
+        Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+        "Phase 3 — Supermemory structured conversion and shadow gate".
+
+        Config-gated: returns ``None`` (meaning "not implemented" per the
+        ABI — the manager falls back to the legacy ``prefetch()`` string
+        path) whenever ``memory.prefetch.structured`` is off. The plain
+        ``prefetch()`` method above is left byte-identical. This method
+        uses the SAME ``query[:200]`` truncation for its api call so that
+        ``legacy_text`` is structurally identical to legacy injection
+        (shadow parity); the full-query fix for the plan's
+        discriminator-loss defect is deferred to the enforce cutover.
+
+        Makes exactly ONE api round-trip — ``get_profile()``, the same
+        single call ``prefetch()`` makes — never a second call for search.
+        Exceptions are deliberately NOT caught here: they propagate to the
+        manager's existing bounded-call machinery
+        (``MemoryManager._run_bounded_provider_call``), which already maps
+        a raised exception to a non-fatal error-empty result for the turn
+        (mirrors ``prefetch()``'s own try/except, just one layer up).
+        """
+        if not self._structured_enabled:
+            return None
+
+        from agent.memory_recall import PrefetchBatch, normalize_candidate
+
+        query = (request.query or "").strip()
+        if not self._active or not self._auto_recall or not self._client or not query:
+            return PrefetchBatch(
+                provider=self.name,
+                candidates=(),
+                provider_status="ok",
+                diagnostics={"search_rows": 0, "malformed_rows": 0, "profile_strings": 0, "candidates": 0},
+                legacy_text="",
+            )
+
+        # SHADOW PARITY (adversarial review blocker fix): the API call uses
+        # the SAME truncated query the legacy prefetch() path uses — one
+        # call, one response, so legacy_text below is STRUCTURALLY
+        # byte-identical to what legacy would inject. The full-query
+        # improvement (the plan's query[:200] discriminator-loss defect) is
+        # deliberately DEFERRED to the enforce cutover, where legacy_text is
+        # unused; fixing it during shadow would make shadow inject different
+        # content than the legacy path for >200-char queries. Intent
+        # classification is unaffected (the manager classifies on the full
+        # request.query).
+        profile = self._client.get_profile(query=request.query[:200])
+
+        include_profile = self._turn_count <= 1 or (self._turn_count % self._profile_frequency == 0)
+        static_facts = profile.get("static") or [] if include_profile else []
+        dynamic_facts = profile.get("dynamic") or [] if include_profile else []
+        search_results = profile.get("search_results") or []
+
+        # legacy_text: byte-identical to what prefetch() would render from
+        # THIS SAME response (same include_profile cadence, same
+        # _format_prefetch_context call) — used ONLY for shadow-mode
+        # injection parity (agent.memory_recall.PrefetchBatch.legacy_text).
+        # Deliberately independent of self._profile_mode below: shadow
+        # injects what the legacy path actually would produce, not what
+        # structured candidate gating chose to keep.
+        legacy_text = _format_prefetch_context(
+            static_facts=static_facts,
+            dynamic_facts=dynamic_facts,
+            search_results=search_results,
+            max_results=self._max_recall_results,
+        )
+
+        candidates: List[Any] = []
+        search_rows = 0
+        malformed_rows = 0
+        for row in search_results:
+            search_rows += 1
+            if not isinstance(row, dict):
+                malformed_rows += 1
+                continue
+            item_id = row.get("id")
+            raw = {
+                "text": row.get("memory"),
+                "item_id": str(item_id) if item_id not in (None, "") else None,
+                "similarity": row.get("similarity"),
+                "section_kind": "semantic_recall",
+                "authority": "advisory_recall",
+                "sensitivity": "normal",
+                "lifecycle_status": "active",
+                # scope_kind / currentness intentionally omitted here —
+                # normalize_candidate() defaults both to "unknown"
+                # (fail-closed for this ungoverned corpus, per plan §Phase
+                # 3). observed_at/verified_at/expires_at are likewise never
+                # set from the row's createdAt/updatedAt — omitted rather
+                # than mapped, so normalize_candidate() defaults them to
+                # None (plan: "never invent fields from provider
+                # creation/update time").
+            }
+            candidate = normalize_candidate(self.name, raw)
+            if candidate is None:
+                malformed_rows += 1
+                continue
+            candidates.append(candidate)
+
+        # profile_mode gates which profile strings become profile_preference
+        # candidates on the structured (gated) path: "off" emits none;
+        # "legacy" promotes both static (persistent) and dynamic
+        # (recent-context) facts, matching prefetch()'s own inclusion;
+        # "preferences_only" (the config default) promotes only the
+        # persistent static facts, since dynamic/recent facts carry even
+        # less durability than the already metadata-poor static ones.
+        profile_strings_count = 0
+        if self._profile_mode != "off":
+            facts_for_candidates = (
+                list(static_facts) + list(dynamic_facts)
+                if self._profile_mode == "legacy"
+                else list(static_facts)
+            )
+            for fact in facts_for_candidates:
+                if not fact or not str(fact).strip():
+                    continue
+                raw = {
+                    "text": str(fact),
+                    "section_kind": "profile_preference",
+                    "authority": "advisory_recall",
+                    "sensitivity": "normal",
+                    "lifecycle_status": "active",
+                    # Provenance all None (metadata-poor by construction) —
+                    # every field left out of raw above defaults to None
+                    # via normalize_candidate().
+                }
+                candidate = normalize_candidate(self.name, raw)
+                if candidate is None:
+                    continue
+                candidates.append(candidate)
+                profile_strings_count += 1
+
+        return PrefetchBatch(
+            provider=self.name,
+            candidates=tuple(candidates),
+            provider_status="ok",
+            diagnostics={
+                "search_rows": search_rows,
+                "malformed_rows": malformed_rows,
+                "profile_strings": profile_strings_count,
+                "candidates": len(candidates),
+            },
+            legacy_text=legacy_text,
+        )
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
         if not self._active or not self._auto_capture or not self._write_enabled or not self._client:
@@ -1075,6 +1260,13 @@ class SupermemoryMemoryProvider(MemoryProvider):
         return sanitized
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        # Phase 3 Pass B — tools_mode: "off" hides supermemory_* tools
+        # entirely (V1 requires this on the enforce canary until read tools
+        # go through the same normalized gate; "legacy" is compatible
+        # default behavior during shadow).
+        if self._tools_mode == "off":
+            return []
+
         def with_kebab_aliases(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             aliases = {
                 "supermemory_store": "supermemory-save",
@@ -1202,6 +1394,8 @@ class SupermemoryMemoryProvider(MemoryProvider):
             return tool_error(f"Profile failed: {exc}")
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+        if self._tools_mode == "off":
+            return tool_error("Supermemory tools are disabled by config (tools_mode: off)")
         if not self._active or not self._client:
             return tool_error("Supermemory is not configured")
         aliases = {

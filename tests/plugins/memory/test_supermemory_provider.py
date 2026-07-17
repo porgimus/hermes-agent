@@ -9,6 +9,7 @@ import urllib.request
 
 import pytest
 
+from agent.memory_recall import PrefetchBatch, PrefetchRequest
 from plugins.memory.supermemory import (
     SupermemoryMemoryProvider,
     _build_ingest_opener,
@@ -38,6 +39,7 @@ class FakeClient:
         self.ingest_calls = []
         self.forgotten_ids = []
         self.forget_by_query_response = {"success": True, "message": "Forgot"}
+        self.last_get_profile_query = None
 
     def add_memory(self, content, metadata=None, *, entity_context="",
                    container_tag=None, custom_id=None):
@@ -54,6 +56,11 @@ class FakeClient:
         return self.search_results
 
     def get_profile(self, query=None, *, container_tag=None):
+        # Recorded (not just returned) so tests can assert exactly what the
+        # caller sent — used by the Phase 3 Pass B structured-prefetch
+        # full-query test (prefetch() truncates to query[:200];
+        # prefetch_structured() must NOT).
+        self.last_get_profile_query = query
         return self.profile_response
 
     def forget_memory(self, memory_id, *, container_tag=None):
@@ -73,6 +80,37 @@ def provider(monkeypatch, tmp_path):
     p = SupermemoryMemoryProvider()
     p.initialize("session-1", hermes_home=str(tmp_path), platform="cli")
     return p
+
+
+@pytest.fixture
+def structured_provider(monkeypatch, tmp_path):
+    """``provider``, but with the Phase 3 Pass B structured ABI turned on."""
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.setattr("plugins.memory.supermemory._SupermemoryClient", FakeClient)
+    p = SupermemoryMemoryProvider()
+    p.initialize(
+        "session-1",
+        hermes_home=str(tmp_path),
+        platform="cli",
+        structured_prefetch=True,
+        profile_mode="legacy",  # promote both static+dynamic facts, matching prefetch()
+    )
+    return p
+
+
+def _prefetch_request(query: str, **overrides) -> PrefetchRequest:
+    base = dict(
+        query=query,
+        session_id="session-1",
+        turn_number=1,
+        platform="cli",
+        agent_identity="",
+        agent_workspace="",
+        project_id=None,
+        repo_id=None,
+    )
+    base.update(overrides)
+    return PrefetchRequest(**base)
 
 
 def test_is_available_false_without_api_key(monkeypatch):
@@ -989,3 +1027,223 @@ def test_clean_text_for_capture_strips_echoed_core_fence_current_shape():
     cleaned2 = _clean_text_for_capture(malformed)
     assert "memory-context" not in cleaned2
     assert "[System note:" not in cleaned2
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Pass B — prefetch_structured() and tools_mode
+#
+# Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+# "Phase 3 — Supermemory structured conversion and shadow gate".
+# ---------------------------------------------------------------------------
+
+
+def test_prefetch_structured_returns_none_when_disabled(provider):
+    """structured disabled by config -> None; legacy prefetch() untouched."""
+    provider._client.profile_response = {
+        "static": [], "dynamic": [],
+        "search_results": [{"id": "m1", "memory": "hello", "similarity": 0.5}],
+    }
+    request = _prefetch_request("what am I working on?")
+    assert provider.prefetch_structured(request) is None
+
+    result = provider.prefetch("what am I working on?")
+    assert "hello" in result
+
+
+def test_prefetch_structured_returns_empty_ok_batch_when_inactive(tmp_path, monkeypatch):
+    """structured enabled but provider inactive (no API key) -> empty-ok batch, not None.
+
+    None specifically means "does not implement the structured ABI" per the
+    plan's Backwards-compatibility contract; a structured-enabled provider
+    with nothing to contribute this turn returns an empty-ok result instead,
+    so the manager never re-calls prefetch() (no double-call).
+    """
+    monkeypatch.delenv("SUPERMEMORY_API_KEY", raising=False)
+    p = SupermemoryMemoryProvider()
+    p.initialize("session-1", hermes_home=str(tmp_path), platform="cli", structured_prefetch=True)
+
+    batch = p.prefetch_structured(_prefetch_request("what am I working on?"))
+    assert batch is not None
+    assert isinstance(batch, PrefetchBatch)
+    assert batch.provider_status == "ok"
+    assert batch.candidates == ()
+
+
+def test_prefetch_structured_maps_search_rows_to_semantic_recall_candidates(structured_provider):
+    """dict search rows -> semantic_recall candidates (allowlisted); malformed rows counted+dropped."""
+    structured_provider._client.profile_response = {
+        "static": [], "dynamic": [],
+        "search_results": [
+            {
+                "id": "m1", "memory": "synthetic-fact-one", "similarity": 0.9,
+                "junk_key": "should never reach the candidate",
+                "createdAt": "2020-01-01T00:00:00Z", "updatedAt": "2020-06-01T00:00:00Z",
+            },
+            # malformed: non-string "memory" (a shape _SupermemoryClient.get_profile()
+            # never actually produces itself, but defends against an unexpected
+            # upstream API change) -- normalize_candidate() rejects non-str text.
+            {"id": "m2", "memory": 12345, "similarity": 0.3},
+            {"memory": "", "similarity": 0.1},  # malformed: empty text
+        ],
+    }
+    batch = structured_provider.prefetch_structured(_prefetch_request("what am I working on?"))
+    assert batch is not None
+    assert batch.provider_status == "ok"
+
+    semantic = [c for c in batch.candidates if c.section_kind == "semantic_recall"]
+    assert len(semantic) == 1
+    candidate = semantic[0]
+    assert candidate.text == "synthetic-fact-one"
+    assert candidate.item_id == "m1"
+    assert candidate.similarity == pytest.approx(0.9)
+    assert candidate.provider == "supermemory"
+    assert candidate.authority == "advisory_recall"
+    assert candidate.sensitivity == "normal"
+    assert candidate.lifecycle_status == "active"
+    assert candidate.scope_kind == "unknown"  # omitted -> normalize_candidate default
+    assert candidate.currentness == "unknown"  # omitted -> normalize_candidate default
+    # Allowlisted only: RecallCandidate has no field for "junk_key" — a junk
+    # provider key is structurally impossible to leak through the dataclass.
+    assert not hasattr(candidate, "junk_key")
+
+    assert batch.diagnostics["search_rows"] == 3
+    assert batch.diagnostics["malformed_rows"] == 2
+
+
+def test_prefetch_structured_never_sets_datetimes_from_provider_timestamps(structured_provider):
+    """createdAt/updatedAt present on the raw row -> candidate datetimes stay None."""
+    structured_provider._client.profile_response = {
+        "static": [], "dynamic": [],
+        "search_results": [
+            {
+                "id": "m1", "memory": "synthetic-fact", "similarity": 0.5,
+                "createdAt": "2020-01-01T00:00:00Z",
+                "updatedAt": "2020-06-01T00:00:00Z",
+                "updated_at": "2020-06-01T00:00:00Z",
+            },
+        ],
+    }
+    batch = structured_provider.prefetch_structured(_prefetch_request("what am I working on?"))
+    (candidate,) = batch.candidates
+    assert candidate.observed_at is None
+    assert candidate.verified_at is None
+    assert candidate.expires_at is None
+
+
+def test_prefetch_structured_profile_strings_become_profile_preference_with_no_provenance(structured_provider):
+    structured_provider.on_turn_start(1, "start")  # turn 1 -> profile included
+    structured_provider._client.profile_response = {
+        "static": ["Jordan prefers concise docs"],
+        "dynamic": ["Working on the Supermemory provider"],
+        "search_results": [],
+    }
+    batch = structured_provider.prefetch_structured(_prefetch_request("what am I working on?"))
+
+    profile_candidates = [c for c in batch.candidates if c.section_kind == "profile_preference"]
+    assert len(profile_candidates) == 2
+    assert {c.text for c in profile_candidates} == {
+        "Jordan prefers concise docs", "Working on the Supermemory provider",
+    }
+    for candidate in profile_candidates:
+        assert candidate.item_id is None
+        assert candidate.source_system is None
+        assert candidate.source_ref is None
+        assert candidate.source_hash is None
+        assert candidate.observed_at is None
+        assert candidate.verified_at is None
+        assert candidate.expires_at is None
+        assert candidate.authority == "advisory_recall"
+    assert batch.diagnostics["profile_strings"] == 2
+
+
+def test_prefetch_structured_query_parity_with_legacy_for_long_queries(structured_provider):
+    """SHADOW PARITY (adversarial review blocker): both paths send the SAME
+    truncated query to the api, so legacy_text is structurally identical to
+    what legacy prefetch() would inject — proven with a QUERY-AWARE fake
+    that returns different results per query, which the old fixed-response
+    fake could never observe."""
+    long_query = "y" * 250
+
+    def _query_aware_get_profile(query=""):
+        if len(query) > 200:
+            return {"static": [], "dynamic": [],
+                    "search_results": [{"memory": "FULL-QUERY-RESULT", "id": "f1", "score": 0.9}]}
+        return {"static": [], "dynamic": [],
+                "search_results": [{"memory": "TRUNCATED-QUERY-RESULT", "id": "t1", "score": 0.8}]}
+
+    structured_provider._client.get_profile = _query_aware_get_profile
+
+    batch = structured_provider.prefetch_structured(_prefetch_request(long_query))
+    legacy_rendering = structured_provider.prefetch(long_query)
+
+    assert "TRUNCATED-QUERY-RESULT" in batch.legacy_text
+    assert "FULL-QUERY-RESULT" not in batch.legacy_text
+    assert batch.legacy_text == legacy_rendering
+
+
+def test_prefetch_structured_legacy_text_matches_legacy_prefetch_rendering(structured_provider):
+    structured_provider._client.profile_response = {
+        "static": ["Jordan prefers concise docs"],
+        "dynamic": ["Working on Supermemory provider"],
+        "search_results": [{"memory": "Uses Hermes", "similarity": 0.8}],
+    }
+    query = "what am I working on?"
+    batch = structured_provider.prefetch_structured(_prefetch_request(query))
+    legacy_result = structured_provider.prefetch(query)
+    assert batch.legacy_text == legacy_result
+    assert batch.legacy_text != ""
+
+
+def test_prefetch_structured_diagnostics_are_aggregate_ints_only(structured_provider):
+    structured_provider._client.profile_response = {
+        "static": ["fact"], "dynamic": [],
+        "search_results": [{"id": "m1", "memory": "synthetic-fact", "similarity": 0.5}],
+    }
+    structured_provider.on_turn_start(1, "start")
+    batch = structured_provider.prefetch_structured(_prefetch_request("what am I working on?"))
+    assert set(batch.diagnostics.keys()) == {"search_rows", "malformed_rows", "profile_strings", "candidates"}
+    for value in batch.diagnostics.values():
+        assert isinstance(value, int)
+        assert not isinstance(value, bool)
+
+
+def test_tools_mode_off_hides_schemas_and_errors_on_call(monkeypatch, tmp_path):
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.setattr("plugins.memory.supermemory._SupermemoryClient", FakeClient)
+    _save_supermemory_config({"tools_mode": "off"}, str(tmp_path))
+    p = SupermemoryMemoryProvider()
+    p.initialize("session-1", hermes_home=str(tmp_path), platform="cli")
+
+    assert p.get_tool_schemas() == []
+    result = json.loads(p.handle_tool_call("supermemory_search", {"query": "x"}))
+    assert "error" in result
+
+
+def test_tools_mode_legacy_keeps_schemas_unchanged(provider):
+    schemas = provider.get_tool_schemas()
+    names = {s["name"] for s in schemas}
+    assert {"supermemory_search", "supermemory_store", "supermemory_forget", "supermemory_profile"} <= names
+
+
+def test_load_supermemory_config_defaults_tools_mode_legacy(tmp_path):
+    config = _load_supermemory_config(str(tmp_path))
+    assert config["tools_mode"] == "legacy"
+
+
+def test_load_supermemory_config_rejects_invalid_tools_mode(tmp_path):
+    _save_supermemory_config({"tools_mode": "bogus"}, str(tmp_path))
+    config = _load_supermemory_config(str(tmp_path))
+    assert config["tools_mode"] == "legacy"
+
+
+def test_deploy_wide_tools_mode_off_kwarg_disables_tools(monkeypatch, tmp_path):
+    """Cross-wiring fix: memory.tools_mode: off in config.yaml (threaded via
+    initialize kwargs) disables model tools even when the plugin-local
+    supermemory.json tools_mode stays 'legacy' — most restrictive wins, so
+    the enforce-requires-tools-off validation rule is mechanically real."""
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.setattr("plugins.memory.supermemory._SupermemoryClient", FakeClient)
+    _save_supermemory_config({"tools_mode": "legacy"}, str(tmp_path))
+    p = SupermemoryMemoryProvider()
+    p.initialize("session-1", hermes_home=str(tmp_path), platform="cli", tools_mode="off")
+    assert p.get_tool_schemas() == []

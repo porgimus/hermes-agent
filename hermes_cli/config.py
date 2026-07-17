@@ -2268,6 +2268,23 @@ DEFAULT_CONFIG = {
         # "hindsight", "holographic", "retaindb", "byterover".
         # Only ONE external provider is allowed at a time.
         "provider": "",
+        # Phase 3 — Supermemory structured conversion and shadow gate.
+        # Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+        # "6. Rendering and budget" > "One total budget". Validated/clamped
+        # by _normalize_memory_prefetch_config() at load time (see below) —
+        # invalid enum values reset to these defaults with a warning.
+        "prefetch": {
+            "structured": False,          # provider advertises prefetch_structured
+            "gate_mode": "off",           # off | shadow | enforce
+            "max_items": 8,
+            "max_chars": 6000,
+            "profile_mode": "preferences_only",   # legacy | preferences_only | off
+            "metrics_sink": "private_jsonl",      # off | log | private_jsonl
+        },
+        # Model-facing supermemory_* tools. "enforce" gate_mode requires this
+        # to be "off" (V1: no enforce canary with ungoverned model tools) —
+        # _normalize_memory_prefetch_config() enforces that at load time.
+        "tools_mode": "legacy",           # legacy | off
     },
 
     # Subagent delegation — override the provider:model used by delegate_task
@@ -6849,6 +6866,120 @@ def _normalize_max_turns_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return config
 
 
+# ── Phase 3 — Supermemory structured conversion and shadow gate ──────────
+# Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+# "6. Rendering and budget" (config semantics). Deliberate deviation from
+# the plan §6 sample block: `runtime_policy_id` / `placement_policy_id` are
+# NOT config keys here — they are code constants
+# (agent.memory_recall.RUNTIME_POLICY_ID / PLACEMENT_POLICY_ID) bound once
+# at MemoryManager construction. Config carrying them would reintroduce
+# per-deploy policy-identity drift the plan's ABI section explicitly rules
+# out ("Policy identity ... is bound once during MemoryManager
+# initialization from validated configuration. It is not a per-request
+# field and cannot vary per turn").
+_MEMORY_PREFETCH_GATE_MODES = frozenset({"off", "shadow", "enforce"})
+_MEMORY_PREFETCH_PROFILE_MODES = frozenset({"legacy", "preferences_only", "off"})
+_MEMORY_PREFETCH_METRICS_SINKS = frozenset({"off", "log", "private_jsonl"})
+_MEMORY_TOOLS_MODES = frozenset({"legacy", "off"})
+_MEMORY_PREFETCH_MAX_ITEMS_RANGE = (1, 64)
+_MEMORY_PREFETCH_MAX_CHARS_RANGE = (500, 50000)
+
+
+def _normalize_memory_prefetch_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and clamp ``memory.prefetch.*`` and ``memory.tools_mode``.
+
+    Runs after the ``DEFAULT_CONFIG`` deep-merge, so ``config["memory"]``
+    already carries the schema default for any key the user omitted —
+    this only needs to repair keys the user set to something invalid.
+    Invalid enum values reset to the schema default with a
+    ``logger.warning``; numeric values clamp into their documented range.
+    ``gate_mode == "enforce"`` requires ``tools_mode == "off"`` (plan V1
+    requirement: no enforce canary with ungoverned model tools) —
+    otherwise ``gate_mode`` is forced back to ``"shadow"`` with a loud
+    warning, never silently to ``"off"`` (an operator who explicitly asked
+    for enforce almost certainly still wants the gate active).
+    """
+    config = dict(config)
+    memory_config = dict(config.get("memory") or {})
+    default_memory = DEFAULT_CONFIG.get("memory", {})
+    default_prefetch = default_memory.get("prefetch", {})
+    prefetch = dict(memory_config.get("prefetch") or {})
+
+    def _reset_enum(key: str, allowed: frozenset, default: Any) -> Any:
+        value = prefetch.get(key, default)
+        if value not in allowed:
+            logger.warning(
+                "memory.prefetch.%s=%r is invalid (must be one of %s); resetting to default %r",
+                key, value, sorted(allowed), default,
+            )
+            return default
+        return value
+
+    def _clamp_int(key: str, default: Any, bounds: "tuple[int, int]") -> int:
+        lo, hi = bounds
+        raw = prefetch.get(key, default)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            logger.warning(
+                "memory.prefetch.%s=%r is not an integer; resetting to default %r",
+                key, raw, default,
+            )
+            return int(default)
+        clamped = max(lo, min(hi, value))
+        if clamped != value:
+            logger.warning(
+                "memory.prefetch.%s=%r is out of range [%d, %d]; clamped to %d",
+                key, value, lo, hi, clamped,
+            )
+        return clamped
+
+    _raw_structured = prefetch.get("structured", default_prefetch.get("structured", False))
+    if isinstance(_raw_structured, str):
+        # String-aware parse: a quoted "false"/"off"/"no" must not become
+        # True via bare bool() on a non-empty string (adversarial review).
+        prefetch["structured"] = _raw_structured.strip().lower() in ("true", "1", "yes", "on")
+    else:
+        prefetch["structured"] = bool(_raw_structured)
+    prefetch["gate_mode"] = _reset_enum(
+        "gate_mode", _MEMORY_PREFETCH_GATE_MODES, default_prefetch.get("gate_mode", "off")
+    )
+    prefetch["profile_mode"] = _reset_enum(
+        "profile_mode", _MEMORY_PREFETCH_PROFILE_MODES, default_prefetch.get("profile_mode", "preferences_only")
+    )
+    prefetch["metrics_sink"] = _reset_enum(
+        "metrics_sink", _MEMORY_PREFETCH_METRICS_SINKS, default_prefetch.get("metrics_sink", "private_jsonl")
+    )
+    prefetch["max_items"] = _clamp_int(
+        "max_items", default_prefetch.get("max_items", 8), _MEMORY_PREFETCH_MAX_ITEMS_RANGE
+    )
+    prefetch["max_chars"] = _clamp_int(
+        "max_chars", default_prefetch.get("max_chars", 6000), _MEMORY_PREFETCH_MAX_CHARS_RANGE
+    )
+    memory_config["prefetch"] = prefetch
+
+    tools_mode = memory_config.get("tools_mode", default_memory.get("tools_mode", "legacy"))
+    if tools_mode not in _MEMORY_TOOLS_MODES:
+        logger.warning(
+            "memory.tools_mode=%r is invalid (must be one of %s); resetting to default %r",
+            tools_mode, sorted(_MEMORY_TOOLS_MODES), default_memory.get("tools_mode", "legacy"),
+        )
+        tools_mode = default_memory.get("tools_mode", "legacy")
+    memory_config["tools_mode"] = tools_mode
+
+    if prefetch["gate_mode"] == "enforce" and tools_mode != "off":
+        logger.warning(
+            "memory.prefetch.gate_mode=enforce requires memory.tools_mode=off "
+            "(V1 forbids an enforce canary with ungoverned model tools); "
+            "forcing gate_mode back to 'shadow'"
+        )
+        prefetch["gate_mode"] = "shadow"
+        memory_config["prefetch"] = prefetch
+
+    config["memory"] = memory_config
+    return config
+
+
 def cfg_get(cfg: Optional[Dict[str, Any]], *keys: str, default: Any = None) -> Any:
     """Traverse nested dict keys safely, returning ``default`` on any miss.
 
@@ -7247,7 +7378,9 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
                         )
                     return copy.deepcopy(lkg_copy) if want_deepcopy else lkg_copy
 
-        normalized = _normalize_root_model_keys(_normalize_max_turns_config(config))
+        normalized = _normalize_memory_prefetch_config(
+            _normalize_root_model_keys(_normalize_max_turns_config(config))
+        )
         expanded = _expand_env_vars(normalized)
         # Managed scope wins at the leaf. Applied AFTER user expansion so a user
         # ${VAR} cannot shadow a managed literal: managed values are expanded only

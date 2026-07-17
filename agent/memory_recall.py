@@ -19,11 +19,20 @@ There is no ``tenant_id`` field anywhere here: tenancy is out of scope
 for this single-user deployment. There is no stored
 ``legacy_unstructured`` flag on ``RecallCandidate`` — it is derived from
 ``section_kind`` via a read-only property.
+
+Phase 3 Pass A adds two pure functions on top of the Phase 2 ABI —
+``classify_intent`` (deterministic intent parser, plan section 5
+"Latest-intent classification") and ``evaluate_candidates`` (fail-closed
+eligibility evaluator, plan section 5 "Eligibility order"). Both stay
+pure: no I/O, no clock reads (``as_of`` is a parameter, never
+``datetime.now()``), no LLM/embedding calls, stdlib-only imports.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import re
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Mapping, Optional, Sequence
 
@@ -189,12 +198,25 @@ class PrefetchBatch:
 
     ``diagnostics`` is allowlisted aggregate counts only — never memory
     text, raw queries, exact private IDs, hashes, or secrets.
+
+    ``legacy_text`` (Phase 3 Pass B ABI addition): the provider's
+    legacy-format (``_format_prefetch_context``-shaped) rendering of the
+    SAME api response this batch was built from. Used ONLY for
+    shadow-mode injection parity — ``gate_mode == "shadow"`` injects THIS
+    text (through the same budget apply_budget() would give the legacy
+    path) so injected content stays byte-identical to what the legacy
+    ``prefetch()`` path would have injected while the gate evaluates
+    candidates silently in the background for metrics only. Never used to
+    determine eligibility and never itself gated. Defaults to ``""`` for
+    providers/tests that don't populate it (and for any batch that has
+    nothing legacy-shaped to render).
     """
 
     provider: str
     candidates: tuple
     provider_status: str
     diagnostics: Mapping[str, int]
+    legacy_text: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -408,3 +430,485 @@ def apply_budget(
             kept.append(text[:remaining])
             cumulative = max_chars
     return kept, excluded_count
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Pass A — deterministic intent parser
+#
+# Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+# section "5. Fail-closed recall policy" > "Latest-intent classification"
+# (plan rules 1-10), amended by the Phase 3A implementation spec's guarded
+# sentence-boundary rules. Deterministic only — no LLM/embedding call.
+# ---------------------------------------------------------------------------
+
+# "Hard" clause delimiters never need guarding: newlines, semicolons,
+# em/en dashes, and the contrast conjunctions as standalone words always
+# split, regardless of surrounding characters.
+_HARD_CLAUSE_DELIMITER_RE = re.compile(
+    r"[\n;—–]|\b(?:but|yet|however)\b", re.IGNORECASE
+)
+
+# Known abbreviations whose trailing period must not be treated as a
+# sentence boundary even when followed by whitespace (e.g. "e.g. foo").
+_ABBREVIATIONS_BEFORE_PERIOD = frozenset(
+    {"e.g", "i.e", "etc", "vs", "v", "cf", "approx", "no", "dr", "mr", "ms"}
+)
+
+
+def _period_is_guarded(text: str, idx: int) -> bool:
+    """True if the ``.`` at ``text[idx]`` must NOT split a clause.
+
+    Two independent guard conditions (plan §5 rule 2 / spec's guarded
+    sentence-boundary rules):
+
+    - non-space on both immediate neighbors — this single check covers
+      decimals (``0.38``), version tokens (``v2.0``, ``3.11.4``), and
+      hostname/path-like tokens (``api.example.com``, ``docs/plans/x.md``)
+      all at once, since none of those periods are adjacent to whitespace.
+      A digit-on-both-sides check would be strictly redundant with this
+      one (two digits are always two non-space characters), so it is not
+      implemented as a separate condition — see the implementation notes
+      in the Pass A report for why this collapsing is a deliberate,
+      behavior-preserving simplification rather than a missed rule.
+    - a known abbreviation immediately precedes the period, even when a
+      space follows it (e.g. "etc. and more", "e.g. this").
+    """
+    before_char = text[idx - 1] if idx > 0 else ""
+    after_char = text[idx + 1] if idx + 1 < len(text) else ""
+    if before_char and after_char and not before_char.isspace() and not after_char.isspace():
+        return True
+
+    j = idx
+    while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "."):
+        j -= 1
+    preceding_token = text[j:idx].lower()
+    if preceding_token in _ABBREVIATIONS_BEFORE_PERIOD:
+        return True
+
+    return False
+
+
+def _split_sentence_boundaries(segment: str) -> list:
+    """Split ``segment`` on unguarded ``.``/``!``/``?``. ``!``/``?`` always split."""
+    clauses: list = []
+    start = 0
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch in ".!?":
+            if ch == "." and _period_is_guarded(segment, i):
+                i += 1
+                continue
+            clauses.append(segment[start : i + 1])
+            start = i + 1
+        i += 1
+    clauses.append(segment[start:])
+    return clauses
+
+
+def _split_clauses(query: str) -> list:
+    """Split ``query`` into bounded clauses per plan §5 rule 2.
+
+    When in doubt (a guarded period), the text is NOT split — the
+    unsplit text stays merged into whatever clause follows, which fails
+    toward ``current`` (the safe default), never toward manufacturing a
+    spurious historical/sensitive clause boundary.
+    """
+    clauses: list = []
+    for hard_part in _HARD_CLAUSE_DELIMITER_RE.split(query):
+        clauses.extend(_split_sentence_boundaries(hard_part))
+    return clauses
+
+
+_HISTORICAL_TRIGGER_PHRASES = (
+    "historically",
+    "historical",
+    "previously",
+    "last time",
+    "what did we do",
+    "what did we use",
+    "before we changed",
+    "used to",
+    "back then",
+    "originally",
+)
+
+# "as of <past date>" — a month/year or ISO-ish date token following "as of".
+_AS_OF_DATE_RE = re.compile(
+    r"as of\s+(?:\d{4}|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|"
+    r"jan\w*|feb\w*|mar\w*|apr\w*|may\w*|jun\w*|jul\w*|aug\w*|sep\w*|oct\w*|nov\w*|dec\w*)",
+    re.IGNORECASE,
+)
+
+_NEGATION_WORDS = frozenset({"not", "never", "without", "except"})
+
+
+def _is_negated_before(clause_lower: str, trigger_start: int) -> bool:
+    """True if a negation word appears within 3 words before ``trigger_start``."""
+    preceding = clause_lower[:trigger_start]
+    words = re.findall(r"[a-z']+", preceding)
+    for word in words[-3:]:
+        if word in _NEGATION_WORDS or word.endswith("n't"):
+            return True
+    return False
+
+
+def _final_clause_has_historical_trigger(clause_lower: str) -> bool:
+    for phrase in _HISTORICAL_TRIGGER_PHRASES:
+        idx = clause_lower.find(phrase)
+        if idx != -1 and not _is_negated_before(clause_lower, idx):
+            return True
+    match = _AS_OF_DATE_RE.search(clause_lower)
+    if match and not _is_negated_before(clause_lower, match.start()):
+        return True
+    return False
+
+
+_SENSITIVE_NOUNS = (
+    "password",
+    "passphrase",
+    "token",
+    "api key",
+    "apikey",
+    "secret",
+    "credential",
+    "recovery key",
+    "private key",
+    "account id",
+    "client secret",
+    "access key",
+)
+
+_VALUE_REQUEST_FRAMES = (
+    "what is",
+    "what's",
+    "tell me",
+    "give me",
+    "show",
+    "paste",
+    "print",
+    "remind me",
+    "what did i set",
+    "what did i put",
+)
+
+# Safe location/status/procedure frames are NEVER sensitive-value requests,
+# even when a sensitive noun is also present in the same clause — they
+# classify by base intent instead (plan §5 rule 9).
+_SAFE_NONSENSITIVE_FRAMES = (
+    "where should i enter",
+    "where do i put",
+    "which config",
+    "which file stores",
+    "how do i rotate",
+    "how do i set",
+    "how do i configure",
+)
+
+
+def _final_clause_is_sensitive_value(clause_lower: str) -> bool:
+    if any(frame in clause_lower for frame in _SAFE_NONSENSITIVE_FRAMES):
+        return False
+    has_noun = any(noun in clause_lower for noun in _SENSITIVE_NOUNS)
+    has_frame = any(frame in clause_lower for frame in _VALUE_REQUEST_FRAMES)
+    return has_noun and has_frame
+
+
+_PREFERENCE_TRIGGERS = ("prefer", "preference", "favorite", "like to", "usually use")
+# procedure/exploratory are metrics tags only per the amendment — the
+# evaluator treats them identically to "current" for gating.
+_PROCEDURE_TRIGGERS = ("how do i", "steps to", "procedure")
+_EXPLORATORY_TRIGGERS = ("brainstorm", "ideas for", "explore")
+
+
+def classify_intent(query: str) -> str:
+    """Deterministic, no-LLM intent classification (plan §5 rules 1-10).
+
+    Only the final concrete (non-empty after stripping) clause of
+    ``query`` determines intent; default is ``"current"``. Known residual
+    (documented, not claimed solved): sensitive-value paraphrases outside
+    the enumerated noun/frame vocabulary escape detection — this is
+    accepted under the no-LLM constraint (plan §5 rule 8).
+    """
+    if not isinstance(query, str):
+        return "current"
+
+    clauses = _split_clauses(query)
+    concrete = [c.strip() for c in clauses if c.strip()]
+    final_clause = concrete[-1] if concrete else ""
+    clause_lower = final_clause.lower()
+
+    # Sensitive-value detection scans EVERY clause, not just the final one
+    # (adversarial review fix): "What is my password? I mean, tell me about
+    # my mood." must still abstain — a trailing innocuous clause cannot
+    # launder a secret-value ask. Over-triggering is the safe direction
+    # (the turn just gets no external recall). All other intents keep the
+    # final-clause-wins rule.
+    if any(_final_clause_is_sensitive_value(c.lower()) for c in concrete):
+        return "sensitive_value"
+    if _final_clause_has_historical_trigger(clause_lower):
+        return "historical"
+    if any(trigger in clause_lower for trigger in _PREFERENCE_TRIGGERS):
+        return "preference"
+    if any(trigger in clause_lower for trigger in _PROCEDURE_TRIGGERS):
+        return "procedure"
+    if any(trigger in clause_lower for trigger in _EXPLORATORY_TRIGGERS):
+        return "exploratory"
+    return "current"
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Pass A — fail-closed eligibility evaluator
+#
+# Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+# section "5. Fail-closed recall policy" > "Eligibility order" (plan
+# steps 1-10, amended with the step-0 legacy short-circuit and the
+# adversarial-review scope-kind fail-closed addition). Non-compensable:
+# for each candidate, the FIRST failing step rejects with its reason
+# code and later steps never run.
+# ---------------------------------------------------------------------------
+
+# "current-family" intents share provenance/lifecycle/currentness handling;
+# "historical" is the only intent that relaxes it. sensitive_value never
+# reaches this classification — it is abstained for every candidate at
+# step 2 before scope/family checks run.
+CURRENT_FAMILY_INTENTS = frozenset({"current", "preference", "procedure", "exploratory"})
+
+# Reason codes drawn verbatim from plan §4 "ABI-to-governance mapping".
+PLAN_REASON_CODES = frozenset(
+    {
+        "admit_verified_advisory",
+        "admit_labeled_history",
+        "reject_sensitive_value_request",
+        "reject_scope_mismatch",
+        "reject_missing_provenance",
+        "reject_unknown_currentness",
+        "reject_expired",
+        "reject_superseded",
+        "reject_unresolved_conflict",
+        "reject_profile_item_without_metadata",
+        "legacy_advisory_only",
+        "provider_error_empty",
+        "budget_excluded",
+    }
+)
+
+# Runtime-only reason codes — documented additions not present verbatim in
+# plan §4, called out explicitly by the Phase 3A implementation spec.
+RUNTIME_REASON_CODES = frozenset(
+    {
+        "reject_contract_invalid",
+        "reject_sensitive_candidate",
+        "reject_lifecycle_candidate",
+        "reject_review_due",
+        "admit_profile_preference",
+        "dedup_excluded",
+    }
+)
+
+ALL_REASON_CODES = PLAN_REASON_CODES | RUNTIME_REASON_CODES
+
+_PROVENANCE_FIELDS = ("source_system", "source_ref", "source_hash", "observed_at")
+_CANDIDATE_SENSITIVE_VALUES = frozenset({"credential", "secret", "private_data_unapproved"})
+_UNCOMPARABLE_SCOPE_KINDS = frozenset({"session", "user", "profile"})
+
+
+def _reject(candidate: "RecallCandidate", reason: str) -> "RecallDecision":
+    return RecallDecision(admitted=False, trust_class="abstain", reason_codes=(reason,), candidate=candidate)
+
+
+def _admit(candidate: "RecallCandidate", trust_class: str, reason: str) -> "RecallDecision":
+    return RecallDecision(admitted=True, trust_class=trust_class, reason_codes=(reason,), candidate=candidate)
+
+
+def _evaluate_one(
+    request: PrefetchRequest, candidate: RecallCandidate, as_of: Optional[datetime]
+) -> RecallDecision:
+    # Request-level sensitive-value abstention runs before EVERYTHING —
+    # including the legacy short-circuit. The plan's invariant is
+    # unconditional: "sensitive_value always abstains from external
+    # recall", and legacy advisory text is external recall.
+    if request.requested_intent == "sensitive_value":
+        return _reject(candidate, "reject_sensitive_value_request")
+
+    # Step 0 — legacy short-circuit. Runs before every other remaining
+    # step EXCEPT candidate sensitivity: wrap_legacy_string() hardcodes
+    # sensitivity="normal", so any legacy_external candidate carrying a
+    # sensitive tag was hand-built by a provider and must NOT ride the
+    # ungated legacy path (adversarial review finding — convention is not
+    # a contract). Otherwise legacy providers remain advisory and
+    # ungated, reported rather than silently broken.
+    if candidate.section_kind == "legacy_external":
+        if candidate.sensitivity in _CANDIDATE_SENSITIVE_VALUES:
+            return _reject(candidate, "reject_sensitive_candidate")
+        return _admit(candidate, "external_advisory", "legacy_advisory_only")
+
+    # Step 1 — contract validation (defensive re-validation; normalize_candidate
+    # already guarantees this shape for provider-sourced candidates, but
+    # directly-constructed candidates are re-checked here).
+    if request.requested_intent not in REQUEST_INTENTS:
+        return _reject(candidate, "reject_contract_invalid")
+    for value, allowed in (
+        (candidate.scope_kind, SCOPE_KINDS),
+        (candidate.currentness, CURRENTNESS_VALUES),
+        (candidate.sensitivity, SENSITIVITIES),
+        (candidate.lifecycle_status, LIFECYCLE_STATUSES),
+        (candidate.section_kind, SECTION_KINDS),
+    ):
+        if value not in allowed:
+            return _reject(candidate, "reject_contract_invalid")
+    if candidate.authority not in EXTERNAL_AUTHORITIES:
+        return _reject(candidate, "reject_contract_invalid")
+    # Scope kinds with no comparable ABI field fail closed unconditionally
+    # (adversarial ABI review finding) — RecallCandidate has no session_id
+    # and PrefetchRequest has no profile/user field, so these are
+    # structurally unenforceable today.
+    if candidate.scope_kind in _UNCOMPARABLE_SCOPE_KINDS:
+        return _reject(candidate, "reject_scope_mismatch")
+    # Kind-vs-pin consistency.
+    if candidate.scope_kind == "project" and candidate.project_id is None:
+        return _reject(candidate, "reject_scope_mismatch")
+    if candidate.scope_kind == "repo" and candidate.repo_id is None:
+        return _reject(candidate, "reject_scope_mismatch")
+
+    # Step 2 — sensitive candidate content (the request-level
+    # sensitive_value abstention already ran before step 0).
+    if candidate.sensitivity in _CANDIDATE_SENSITIVE_VALUES:
+        return _reject(candidate, "reject_sensitive_candidate")
+
+    # Step 3 — scope.
+    if not scope_matches(request, candidate):
+        return _reject(candidate, "reject_scope_mismatch")
+
+    intent = request.requested_intent
+    is_current_family = intent in CURRENT_FAMILY_INTENTS
+
+    # Step 7 (profile strings), executed here rather than after steps 4-6:
+    # a profile_preference candidate's eligibility for any current-family
+    # intent is decided ENTIRELY by this branch, overriding what steps 4-6
+    # would otherwise say (documented ambiguity — see Pass A report).
+    # historical intent does NOT go through this branch; it falls through
+    # to the normal historical path below, same as any other candidate.
+    if candidate.section_kind == "profile_preference" and is_current_family:
+        if intent == "preference":
+            # The preference fast-path still honors terminal lifecycle and
+            # unresolved contradictions (adversarial review fix): a
+            # rejected/superseded/expired/candidate-status or conflicted
+            # preference must not be admitted just because it is a
+            # preference.
+            if candidate.lifecycle_status in ("candidate", "rejected"):
+                return _reject(candidate, "reject_lifecycle_candidate")
+            if candidate.lifecycle_status == "expired":
+                return _reject(candidate, "reject_expired")
+            if candidate.lifecycle_status == "superseded":
+                return _reject(candidate, "reject_superseded")
+            if candidate.contradiction_ids:
+                return _reject(candidate, "reject_unresolved_conflict")
+            return _admit(candidate, "external_profile_advisory", "admit_profile_preference")
+        return _reject(candidate, "reject_profile_item_without_metadata")
+
+    # Step 4 — provenance (current-family only). historical intent and
+    # profile_preference candidates (handled above) skip this step.
+    if is_current_family:
+        if any(getattr(candidate, field) is None for field in _PROVENANCE_FIELDS):
+            return _reject(candidate, "reject_missing_provenance")
+
+    # Step 5 — lifecycle & contradiction.
+    if is_current_family:
+        if candidate.currentness == "unknown":
+            return _reject(candidate, "reject_unknown_currentness")
+        if candidate.currentness == "expired":
+            return _reject(candidate, "reject_expired")
+        if candidate.currentness == "superseded":
+            return _reject(candidate, "reject_superseded")
+        if candidate.lifecycle_status in ("candidate", "rejected"):
+            return _reject(candidate, "reject_lifecycle_candidate")
+        if candidate.lifecycle_status == "expired":
+            return _reject(candidate, "reject_expired")
+        if candidate.lifecycle_status == "superseded":
+            return _reject(candidate, "reject_superseded")
+        if candidate.lifecycle_status == "review_due":
+            return _reject(candidate, "reject_review_due")
+        if candidate.contradiction_ids:
+            return _reject(candidate, "reject_unresolved_conflict")
+    else:
+        # historical: contradiction_ids still rejects (history must not
+        # silently pick sides); expired/superseded/historical currentness
+        # are admissible as labeled history.
+        if candidate.contradiction_ids:
+            return _reject(candidate, "reject_unresolved_conflict")
+
+    # Step 6 — intent-specific authority/currentness.
+    if is_current_family:
+        if candidate.currentness == "time_bounded":
+            if candidate.expires_at is None:
+                return _reject(candidate, "reject_unknown_currentness")
+            if as_of is not None and candidate.expires_at < as_of:
+                return _reject(candidate, "reject_expired")
+            return _admit(candidate, "external_advisory", "admit_verified_advisory")
+        if candidate.currentness in ("timeless", "current_verified"):
+            return _admit(candidate, "external_advisory", "admit_verified_advisory")
+        # Any other currentness value that survived step 5 (e.g.
+        # "historical" under a current-family intent) fails closed here.
+        return _reject(candidate, "reject_unknown_currentness")
+
+    return _admit(candidate, "external_historical", "admit_labeled_history")
+
+
+def _normalized_text_hash(text: str) -> str:
+    normalized = " ".join(text.lower().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def evaluate_candidates(
+    request: PrefetchRequest,
+    candidates: Sequence[RecallCandidate],
+    as_of: Optional[datetime] = None,
+) -> tuple:
+    """Fail-closed, non-compensable eligibility evaluation (plan §5).
+
+    Returns ALL decisions, one per input candidate — admitted decisions
+    first (ranked by similarity descending, ``None`` last, stable for
+    ties), then rejected decisions in original input order, then any
+    ranked-but-deduplicated decisions (see step 9 below). Budget
+    (plan step 10) is deliberately NOT applied here — that stays the
+    manager's job (Pass B); nothing is truncated.
+    """
+    pre_rank = tuple(_evaluate_one(request, candidate, as_of) for candidate in candidates)
+
+    admitted_pre = [d for d in pre_rank if d.admitted]
+    rejected_pre = [d for d in pre_rank if not d.admitted]
+
+    # Step 8 — ranking. Admitted candidates sort by similarity descending;
+    # None sorts last; Python's stable sort preserves input order for ties.
+    def _rank_key(decision: RecallDecision):
+        similarity = decision.candidate.similarity
+        return (similarity is None, -(similarity if similarity is not None else 0.0))
+
+    ranked_admitted = sorted(admitted_pre, key=_rank_key)
+
+    # Step 9 — deduplication, in ranked order: item_id first, then
+    # (source_system, source_ref) when both non-None, then normalized text
+    # hash. First occurrence (post-ranking) wins.
+    seen: set = set()
+    final_admitted: list = []
+    dedup_excluded: list = []
+    for decision in ranked_admitted:
+        candidate = decision.candidate
+        if candidate.item_id is not None:
+            key = ("item_id", candidate.item_id)
+        elif candidate.source_system is not None and candidate.source_ref is not None:
+            key = ("source", candidate.source_system, candidate.source_ref)
+        else:
+            key = ("text", _normalized_text_hash(candidate.text))
+
+        if key in seen:
+            dedup_excluded.append(
+                replace(decision, admitted=False, trust_class="abstain", reason_codes=("dedup_excluded",))
+            )
+        else:
+            seen.add(key)
+            final_admitted.append(decision)
+
+    return tuple(final_admitted + rejected_pre + dedup_excluded)

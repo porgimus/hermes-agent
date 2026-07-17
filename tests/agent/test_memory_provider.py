@@ -1,9 +1,12 @@
 """Tests for the memory provider interface, manager, and builtin provider."""
 
 import json
+import os
+import stat
 import threading
 import time
 import pytest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -791,6 +794,263 @@ class TestPhase2TypedABI:
 
         result = mgr.prefetch_all("query")
         assert result == "L" * 6000
+
+
+class TestPhase3PassBGate:
+    """Phase 3 Pass B — shadow-gate wiring, metrics sink, gate-mode rendering.
+
+    Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+    "Phase 3 — Supermemory structured conversion and shadow gate" + "6.
+    Rendering and budget". Pure evaluator/intent-parser fixtures live in
+    tests/agent/test_memory_gate.py; this class covers the MANAGER's
+    gate-mode branching, injection parity, and the sanitized metrics sink.
+    """
+
+    LEGACY_TEXT = "## Relevant Memories\n- synthetic recalled fact about dark mode"
+
+    _METRICS_EVENT_ALLOWLIST = {
+        "ts", "policy_id", "placement_policy_id", "gate_mode", "intent",
+        "candidates", "admitted", "rejected_by_reason", "abstained",
+        "budget_excluded", "gate_latency_ms", "profile_strings", "malformed",
+    }
+
+    @staticmethod
+    def _shadow_batch_factory(*, legacy_text=None, candidates=None,
+                               profile_strings=2, malformed_rows=1):
+        legacy = TestPhase3PassBGate.LEGACY_TEXT if legacy_text is None else legacy_text
+        cands = candidates if candidates is not None else (
+            _candidate(text="synthetic-candidate-text", item_id="cand-1"),
+        )
+
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external",
+                candidates=cands,
+                provider_status="ok",
+                diagnostics={"profile_strings": profile_strings, "malformed_rows": malformed_rows},
+                legacy_text=legacy,
+            )
+
+        return _make_batch
+
+    # -- gate_mode constructor validation --------------------------------------
+
+    def test_invalid_gate_mode_raises(self):
+        with pytest.raises(ValueError):
+            MemoryManager(gate_mode="bogus")
+
+    # -- shadow: injection parity ----------------------------------------------
+
+    def test_shadow_injects_legacy_text_byte_identical(self, tmp_path):
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(tmp_path / "metrics"))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("what am I working on?")
+        assert result == self.LEGACY_TEXT
+
+    def test_shadow_evaluator_ran_and_wrote_one_metrics_event(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        metrics_path = metrics_dir / "memory-gate.jsonl"
+        assert metrics_path.exists()
+        lines = metrics_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 1
+        event = json.loads(lines[0])
+        assert event["gate_mode"] == "shadow"
+        assert event["candidates"] == 1
+        assert event["profile_strings"] == 2
+        assert event["malformed"] == 1
+
+    def test_shadow_causes_zero_provider_writes(self, tmp_path):
+        """No add_memory/sync/write side effect — shadow only reads and evaluates."""
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(tmp_path / "metrics"))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        assert provider.memory_writes == []
+        assert provider.synced_turns == []
+
+    # -- shadow: metrics file discipline ---------------------------------------
+
+    def test_shadow_metrics_file_permissions(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        metrics_path = metrics_dir / "memory-gate.jsonl"
+        assert stat.S_IMODE(metrics_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(metrics_path.stat().st_mode) == 0o600
+
+    def test_shadow_metrics_event_keys_exactly_the_allowlist(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        event = json.loads(
+            (metrics_dir / "memory-gate.jsonl").read_text(encoding="utf-8").strip()
+        )
+        assert set(event.keys()) == self._METRICS_EVENT_ALLOWLIST
+
+    def test_shadow_metrics_file_contains_no_fixture_memory_or_query_text_or_ids(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        secret_query = "what does SECRET-QUERY-MARKER mean?"
+        secret_candidate_text = "SECRET-MEMORY-TEXT-MARKER"
+        secret_item_id = "SECRET-ITEM-ID-MARKER"
+        batch_factory = self._shadow_batch_factory(
+            legacy_text="## Relevant Memories\n- " + secret_candidate_text,
+            candidates=(_candidate(text=secret_candidate_text, item_id=secret_item_id),),
+        )
+        provider = StructuredMemoryProvider("external", batch_factory=batch_factory)
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all(secret_query)
+
+        raw = (metrics_dir / "memory-gate.jsonl").read_text(encoding="utf-8")
+        assert secret_query not in raw
+        assert secret_candidate_text not in raw
+        assert secret_item_id not in raw
+
+    # -- off: evaluator never runs ----------------------------------------------
+
+    def test_off_gate_mode_never_calls_evaluator(self, monkeypatch):
+        import agent.memory_manager as memory_manager_module
+
+        called = {"classify": False, "evaluate": False}
+
+        def _spy_classify(*args, **kwargs):
+            called["classify"] = True
+            return "current"
+
+        def _spy_evaluate(*args, **kwargs):
+            called["evaluate"] = True
+            return ()
+
+        monkeypatch.setattr(memory_manager_module, "classify_intent", _spy_classify)
+        monkeypatch.setattr(memory_manager_module, "evaluate_candidates", _spy_evaluate)
+
+        mgr = MemoryManager(gate_mode="off")
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        assert called == {"classify": False, "evaluate": False}
+
+    # -- enforce: admitted-only rendering + sensitive_value abstention ----------
+
+    def test_enforce_renders_only_admitted_candidates(self):
+        admitted = _candidate(
+            item_id="admit-me", source_system="supermemory", source_ref="mem-1",
+            source_hash="hash-1", observed_at=datetime(2026, 1, 1),
+            scope_kind="cross_agent", authority="advisory_recall",
+            currentness="current_verified", lifecycle_status="active",
+            sensitivity="normal", section_kind="semantic_recall", similarity=0.9,
+            text="synthetic-admitted-fact",
+        )
+        rejected = _candidate(
+            item_id="reject-me", text="should never surface",
+            source_system="supermemory", source_ref="mem-2", source_hash="hash-2",
+            observed_at=datetime(2026, 1, 1), scope_kind="cross_agent",
+            authority="advisory_recall", currentness="expired", lifecycle_status="active",
+            sensitivity="normal", section_kind="semantic_recall", similarity=0.1,
+        )
+
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external", candidates=(rejected, admitted),
+                provider_status="ok", diagnostics={},
+                legacy_text="LEGACY TEXT MUST NOT APPEAR",
+            )
+
+        mgr = MemoryManager(gate_mode="enforce")
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("what is the current status?")
+        assert "synthetic-admitted-fact" in result
+        assert "should never surface" not in result
+        assert "LEGACY TEXT MUST NOT APPEAR" not in result
+
+    def test_enforce_sensitive_value_request_injects_empty(self):
+        candidate = _candidate(
+            item_id="c1", source_system="supermemory", source_ref="mem-1",
+            source_hash="hash-1", observed_at=datetime(2026, 1, 1),
+            scope_kind="cross_agent", authority="advisory_recall",
+            currentness="current_verified", lifecycle_status="active",
+            sensitivity="normal", section_kind="semantic_recall", similarity=0.9,
+        )
+
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external", candidates=(candidate,), provider_status="ok",
+                diagnostics={}, legacy_text="LEGACY TEXT MUST NOT APPEAR",
+            )
+
+        mgr = MemoryManager(gate_mode="enforce")
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("what's my supabase api key")
+        assert result == ""
+
+    # -- metrics: rotation + retention -------------------------------------------
+
+    def test_metrics_rotates_when_oversized_and_prunes_old_rotated_files(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        metrics_dir.mkdir()
+        metrics_path = metrics_dir / "memory-gate.jsonl"
+        metrics_path.write_bytes(b"x" * (6 * 1024 * 1024))
+
+        old_rotated = metrics_dir / "memory-gate-1.jsonl"
+        old_rotated.write_text("old\n", encoding="utf-8")
+        old_mtime = time.time() - (40 * 86400)
+        os.utime(old_rotated, (old_mtime, old_mtime))
+
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        # The pre-seeded old rotated file (>30 days) was pruned; the oversized
+        # original was rotated aside (into memory-gate-2.jsonl, since -1 was
+        # occupied) and a fresh, small memory-gate.jsonl now holds the write.
+        assert not old_rotated.exists()
+        assert metrics_path.exists()
+        assert metrics_path.stat().st_size < (6 * 1024 * 1024)
+        assert (metrics_dir / "memory-gate-2.jsonl").exists()
+
+    # -- metrics: write failure never breaks the turn ----------------------------
+
+    def test_metrics_write_failure_does_not_raise_or_block_turn(self, tmp_path, monkeypatch):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        def _boom(*args, **kwargs):
+            raise OSError("simulated unwritable metrics dir")
+
+        monkeypatch.setattr(mgr, "_append_gate_metrics_line", _boom)
+
+        result = mgr.prefetch_all("what am I working on?")
+        assert result == self.LEGACY_TEXT  # turn proceeded normally despite the metrics failure
+        assert not metrics_dir.exists()  # mkdir happens inside the patched-out method
 
 
 class TestPluginMemoryDiscovery:
@@ -1968,3 +2228,20 @@ class TestMemoryInjectionRejectsMalformedSchema:
         names = {t["function"]["name"] for t in agent.tools}
         assert names == {"good_tool"}
         assert agent.valid_tool_names == {"good_tool"}
+
+
+def test_metrics_sink_off_writes_no_file(tmp_path):
+    """metrics_sink wiring fix: 'off' and 'log' sinks never touch disk."""
+    from agent.memory_manager import MemoryManager
+
+    for sink in ("off", "log"):
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(tmp_path / sink), metrics_sink=sink)
+        mgr._write_gate_metrics(
+            intent="current", decisions=(), latency_ms=1.0,
+            budget_excluded=0, profile_strings=0, malformed=0,
+        )
+        assert not (tmp_path / sink).exists()
+
+    import pytest as _pytest
+    with _pytest.raises(ValueError):
+        MemoryManager(metrics_sink="bogus")
