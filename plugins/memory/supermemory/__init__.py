@@ -164,6 +164,18 @@ _CONTEXT_STRIP_RE = re.compile(
 _CONTAINERS_STRIP_RE = re.compile(
     r"<supermemory-containers>[\s\S]*?</supermemory-containers>\s*", re.DOTALL
 )
+# Mirror core's memory_manager fence/note patterns (kept local so the plugin
+# stays self-contained): used by _clean_text_for_capture to keep echoed
+# recall context out of captured conversations.
+_MEMORY_CONTEXT_SPAN_STRIP_RE = re.compile(
+    r"<\s*memory-context\s*>[\s\S]*?<\s*/\s*memory-context\s*>\s*", re.IGNORECASE
+)
+_MEMORY_CONTEXT_TAG_STRIP_RE = re.compile(r"<\s*/?\s*memory-context\s*>", re.IGNORECASE)
+_MEMORY_NOTE_STRIP_RE = re.compile(
+    r"\[System\s+note:\s*The\s+following\s+is\s+recalled\s+(?:external\s+)?"
+    r"memory\s+context,\s*NOT\s+new\s+user\s+input\.[^\]]*\]\s*",
+    re.IGNORECASE,
+)
 _DEFAULT_ENTITY_CONTEXT = (
     "User-assistant conversation. Format: [role: user]...[user:end] and "
     "[role: assistant]...[assistant:end].\n\n"
@@ -367,17 +379,29 @@ def _format_prefetch_context(static_facts: list, dynamic_facts: list, search_res
     if not sections:
         return ""
 
-    intro = (
-        "The following is background context from long-term memory. Use it silently when relevant. "
-        "Do not force memories into the conversation."
-    )
-    body = "\n\n".join(sections)
-    return f"<supermemory-context>\n{intro}\n\n{body}\n</supermemory-context>"
+    # Phase 1 — advisory external-memory fence: no longer wraps this in its
+    # own <supermemory-context> envelope or intro line. Core's
+    # build_memory_context_block() now supplies the single fence
+    # (<memory-context>) and the single advisory system note — this plugin
+    # just returns the bare sections text as the payload of that one
+    # envelope, instead of stacking a second, differently-worded trust
+    # surface inside it (the old double-wrapper characterized in Phase 0).
+    return "\n\n".join(sections)
 
 
 def _clean_text_for_capture(text: str) -> str:
     text = _CONTEXT_STRIP_RE.sub("", text or "")
     text = _CONTAINERS_STRIP_RE.sub("", text)
+    # Phase 1 regression guard: since the plugin no longer wraps its prefetch
+    # payload in <supermemory-context>, an assistant that echoes the injected
+    # block verbatim would otherwise carry the recalled payload — bare inside
+    # core's <memory-context> fence — straight into capture, re-ingesting
+    # recalled (possibly stale or sensitive) memory as if it were new
+    # conversation. Strip core's fence spans, stray fence tags, and any
+    # recalled-memory system-note line from captured text too.
+    text = _MEMORY_CONTEXT_SPAN_STRIP_RE.sub("", text)
+    text = _MEMORY_CONTEXT_TAG_STRIP_RE.sub("", text)
+    text = _MEMORY_NOTE_STRIP_RE.sub("", text)
     return text.strip()
 
 
