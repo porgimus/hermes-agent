@@ -6,12 +6,14 @@ explicit memory tools, cleaned turn capture, and session-end conversation ingest
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import re
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,12 +35,125 @@ _MIN_CAPTURE_LENGTH = 10
 _MAX_ENTITY_CONTEXT_LENGTH = 1500
 _DEFAULT_BASE_URL = "https://api.supermemory.ai"
 _API_KEY_URL = "http://app.supermemory.ai/integrations?connect=hermes"
+_CLOUD_HOST = urllib.parse.urlsplit(_DEFAULT_BASE_URL).hostname or "api.supermemory.ai"
+_LOOPBACK_LITERAL_HOSTNAMES = {"localhost"}
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    """True only if hostname is LITERALLY a loopback name/IP.
+
+    Never resolves DNS — a hostname that merely *resolves* to loopback (a
+    DNS-rebinding vector) must never qualify here.
+    """
+    if hostname in _LOOPBACK_LITERAL_HOSTNAMES:
+        return True
+    if "%" in hostname:
+        # Zone-scoped literals like ::1%eth0 are not exploitable (still ::1)
+        # but have no legitimate use as a base URL; reject for strictness.
+        return False
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        # e.g. ::ffff:127.0.0.1 — ipaddress.is_loopback surprisingly treats
+        # this as loopback too, but it's a distinct routable IPv6
+        # representation and a known SSRF/guard-bypass vector across HTTP
+        # libraries that disagree on how to handle it. Reject explicitly.
+        return False
+    return ip.is_loopback
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    try:
+        hostname = urllib.parse.urlsplit(origin).hostname or ""
+    except ValueError:
+        return False
+    return _is_loopback_host(hostname)
+
+
+def _validate_base_url(raw: str) -> str:
+    """Enforce the Supermemory egress destination policy.
+
+    Accepts exactly:
+      - the official cloud origin: https://api.supermemory.ai (no explicit
+        port other than 443); or
+      - a loopback origin: http or https, any port, where the host is
+        LITERALLY "localhost", a 127.0.0.0/8 IPv4 literal, or ::1 / [::1].
+
+    Root-only, always: path empty or "/", no query, no fragment, no
+    embedded credentials (user:pass@), no whitespace, ASCII hosts only (any
+    non-ASCII or "xn--" punycode host is rejected — kills homograph
+    lookalikes of the cloud host).
+
+    Raises ValueError with a descriptive message on any violation. Never
+    silently falls back to the cloud default — an invalid override must fail
+    loudly, not become surprise cloud egress from a typo. Returns the
+    normalized origin "scheme://host[:port]" with no trailing slash.
+    """
+    text = raw or ""
+    if not text.strip() or any(ch.isspace() for ch in text):
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (empty or contains whitespace): {raw!r}")
+
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL: {raw!r}") from exc
+
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL scheme (must be http/https): {raw!r}")
+    if parts.username or parts.password:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (embedded credentials not allowed): {raw!r}")
+    if parts.query or parts.fragment:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (must be a root origin, no query/fragment): {raw!r}")
+    if parts.path not in ("", "/"):
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (must be a root origin, no path): {raw!r}")
+
+    try:
+        raw_host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (bad host/port): {raw!r}") from exc
+    if not raw_host:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (missing host): {raw!r}")
+
+    try:
+        raw_host.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (non-ASCII host not allowed): {raw!r}") from exc
+    if raw_host.startswith("xn--") or ".xn--" in raw_host:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (punycode host not allowed): {raw!r}")
+
+    if scheme == "https" and raw_host == _CLOUD_HOST and port in (None, 443):
+        return f"https://{_CLOUD_HOST}"
+
+    if _is_loopback_host(raw_host):
+        host_repr = f"[{raw_host}]" if ":" in raw_host else raw_host
+        origin = f"{scheme}://{host_repr}"
+        if port is not None:
+            origin += f":{port}"
+        return origin
+
+    raise ValueError(
+        f"Invalid SUPERMEMORY_BASE_URL (destination not allowed — only "
+        f"{_CLOUD_HOST} or a loopback host is permitted): {raw!r}"
+    )
 
 
 def _resolve_base_url() -> str:
     # Mirror the SDK's SUPERMEMORY_BASE_URL fallback so every request path,
     # including the raw conversations ingest, targets the same server.
-    return os.environ.get("SUPERMEMORY_BASE_URL", "").strip().rstrip("/") or _DEFAULT_BASE_URL
+    # Empty/unset resolves to the cloud default without validation (upstream-
+    # compatible behavior). Any explicit override is validated against the
+    # destination policy above and must fail loudly (ValueError) rather than
+    # silently falling back to cloud egress on a typo'd value.
+    raw = os.environ.get("SUPERMEMORY_BASE_URL", "").strip()
+    if not raw:
+        return _DEFAULT_BASE_URL
+    return _validate_base_url(raw)
+
+
 _TRIVIAL_RE = re.compile(
     r"^(ok|okay|thanks|thank you|got it|sure|yes|no|yep|nope|k|ty|thx|np)\.?$",
     re.IGNORECASE,
@@ -71,6 +186,7 @@ def _default_config() -> dict:
         "search_mode": _DEFAULT_SEARCH_MODE,
         "entity_context": _DEFAULT_ENTITY_CONTEXT,
         "api_timeout": _DEFAULT_API_TIMEOUT,
+        "require_local_base_url": False,
         "enable_custom_container_tags": False,
         "custom_containers": [],
         "custom_container_instructions": "",
@@ -135,6 +251,7 @@ def _load_supermemory_config(hermes_home: str) -> dict:
         config["api_timeout"] = max(0.5, min(15.0, float(config.get("api_timeout", _DEFAULT_API_TIMEOUT))))
     except Exception:
         config["api_timeout"] = _DEFAULT_API_TIMEOUT
+    config["require_local_base_url"] = _as_bool(config.get("require_local_base_url"), False)
 
     # Multi-container support
     config["enable_custom_container_tags"] = _as_bool(config.get("enable_custom_container_tags"), False)
@@ -268,8 +385,32 @@ def _is_trivial_message(text: str) -> bool:
     return bool(_TRIVIAL_RE.match((text or "").strip()))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect. Any 3xx response becomes an HTTPError,
+    which the caller's existing except/logging path treats as an ingest
+    failure — it is never chased to a second, attacker- or
+    misconfiguration-controlled destination (the bearer token is attached
+    to the original request only).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_ingest_opener() -> urllib.request.OpenerDirector:
+    """Dedicated opener for the raw conversations ingest POST.
+
+    ``urllib.request.urlopen`` honors HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env
+    proxies and follows redirects by default — both are egress surfaces this
+    phase closes. ``ProxyHandler({})`` disables proxy honoring; ``_NoRedirect``
+    disables redirect following.
+    """
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 class _SupermemoryClient:
-    def __init__(self, api_key: str, timeout: float, container_tag: str, search_mode: str = "hybrid"):
+    def __init__(self, api_key: str, timeout: float, container_tag: str, search_mode: str = "hybrid",
+                 require_local_base_url: bool = False):
         # Lazy-install the supermemory SDK on demand. ensure() honors
         # security.allow_lazy_installs (default true) and, on a sealed Docker
         # venv, redirects the install to the durable target. On failure we
@@ -284,18 +425,37 @@ class _SupermemoryClient:
             pass
 
         from supermemory import Supermemory
+        import httpx
 
         self._api_key = api_key
         self._container_tag = container_tag
         self._search_mode = search_mode if search_mode in _VALID_SEARCH_MODES else _DEFAULT_SEARCH_MODE
         self._timeout = timeout
         self._base_url = _resolve_base_url()
+        if require_local_base_url and not _is_loopback_origin(self._base_url):
+            # Deployment-required loopback (config, not hardcode): fail closed.
+            # Caller (initialize()) catches this and leaves the provider
+            # inactive — no recall, no capture, no egress at all.
+            raise ValueError(
+                "require_local_base_url is set but the resolved Supermemory "
+                f"base URL ({self._base_url}) is not a loopback origin; "
+                "refusing to activate the Supermemory provider."
+            )
+        self._opener = _build_ingest_opener()
         self._client = Supermemory(
             api_key=api_key,
             base_url=self._base_url,
             timeout=timeout,
             max_retries=0,
             default_headers={"x-sm-source": "hermes"},
+            # trust_env=False / follow_redirects=False close the same
+            # proxy-honoring and redirect-following egress surfaces that
+            # _build_ingest_opener() closes for the raw conversations POST
+            # below, for every SDK-routed call (search, add_memory, profile,
+            # forget). Do not also set timeout= here — the SDK reconciles its
+            # own `timeout` argument against the http_client's per-request
+            # timeout; setting both would risk a silently-ignored conflict.
+            http_client=httpx.Client(trust_env=False, follow_redirects=False),
         )
 
     def _merge_metadata(self, metadata: Optional[dict]) -> dict:
@@ -405,7 +565,7 @@ class _SupermemoryClient:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self._timeout + 3):
+        with self._opener.open(req, timeout=self._timeout + 3):
             return
 
 
@@ -440,6 +600,7 @@ def _probe_supermemory_connection(api_key: str, hermes_home: str, *, identity: s
             timeout=config["api_timeout"],
             container_tag=status["container_tag"],
             search_mode=config["search_mode"],
+            require_local_base_url=config["require_local_base_url"],
         )
         profile = client.get_profile()
         facts = [
@@ -539,6 +700,7 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._search_mode = _DEFAULT_SEARCH_MODE
         self._entity_context = _DEFAULT_ENTITY_CONTEXT
         self._api_timeout = _DEFAULT_API_TIMEOUT
+        self._require_local_base_url = False
         self._hermes_home = ""
         self._write_enabled = True
         self._active = False
@@ -653,6 +815,7 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._search_mode = self._config["search_mode"]
         self._entity_context = self._config["entity_context"]
         self._api_timeout = self._config["api_timeout"]
+        self._require_local_base_url = self._config["require_local_base_url"]
         self._enable_custom_containers = self._config["enable_custom_container_tags"]
         self._custom_containers = self._config["custom_containers"]
         self._custom_container_instructions = self._config["custom_container_instructions"]
@@ -671,8 +834,12 @@ class SupermemoryMemoryProvider(MemoryProvider):
                     timeout=self._api_timeout,
                     container_tag=self._container_tag,
                     search_mode=self._search_mode,
+                    require_local_base_url=self._require_local_base_url,
                 )
             except Exception:
+                # Fails closed: require_local_base_url violations (and any
+                # other construction failure) land here — provider stays
+                # inactive, so recall AND capture are both off, no egress.
                 logger.warning("Supermemory initialization failed", exc_info=True)
                 self._active = False
                 self._client = None
@@ -775,8 +942,12 @@ class SupermemoryMemoryProvider(MemoryProvider):
         old_session_id = self._session_id
         old_turns = list(self._session_turns)
 
-        # Flush previous session via conversations ingest (with metadata)
-        if old_turns and old_session_id:
+        # Flush previous session via conversations ingest (with metadata).
+        # auto_capture gates the flush ONLY — session bookkeeping below (new
+        # session id, cleared buffer, reset turn count) must always run so a
+        # capture-disabled session never carries a stale buffer forward, and
+        # so a disabled session never leaks its turns via this path either.
+        if self._auto_capture and old_turns and old_session_id:
             messages: list[dict] = []
             for turn in old_turns:
                 if turn.get("user"):
@@ -827,7 +998,9 @@ class SupermemoryMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         # Emergency fallback (crashes only). Buffer is cleared on normal on_session_end().
-        if self._active and self._write_enabled and self._client and self._session_turns and self._session_id:
+        # Gated on auto_capture too: if capture is off, the buffered turns are
+        # dropped here rather than ingested — that is the point.
+        if self._active and self._auto_capture and self._write_enabled and self._client and self._session_turns and self._session_id:
             logger.warning("Supermemory: Saving session via shutdown (session=%s, turns=%d)", self._session_id, len(self._session_turns))
 
             messages: list[dict] = []

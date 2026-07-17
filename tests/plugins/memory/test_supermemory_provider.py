@@ -1,27 +1,37 @@
+import http.client
+import io
 import json
 import os
 import stat
 import threading
+import urllib.error
+import urllib.request
 
 import pytest
 
 from plugins.memory.supermemory import (
     SupermemoryMemoryProvider,
+    _build_ingest_opener,
     _clean_text_for_capture,
     _format_connection_summary,
     _format_prefetch_context,
     _load_supermemory_config,
     _probe_supermemory_connection,
+    _resolve_base_url,
     _save_supermemory_config,
+    _SupermemoryClient,
+    _validate_base_url,
 )
 
 
 class FakeClient:
-    def __init__(self, api_key: str, timeout: float, container_tag: str, search_mode: str = "hybrid"):
+    def __init__(self, api_key: str, timeout: float, container_tag: str, search_mode: str = "hybrid",
+                 require_local_base_url: bool = False):
         self.api_key = api_key
         self.timeout = timeout
         self.container_tag = container_tag
         self.search_mode = search_mode
+        self.require_local_base_url = require_local_base_url
         self.add_calls = []
         self.search_results = []
         self.profile_response = {"static": [], "dynamic": [], "search_results": []}
@@ -210,8 +220,6 @@ def test_on_session_end_skips_when_auto_capture_off(monkeypatch, tmp_path):
 
 
 def test_ingest_conversation_honors_base_url_env(monkeypatch):
-    from plugins.memory.supermemory import _SupermemoryClient
-
     monkeypatch.setenv("SUPERMEMORY_BASE_URL", "http://localhost:6767/")
     client = _SupermemoryClient("test-key", timeout=5.0, container_tag="hermes")
     assert client._base_url == "http://localhost:6767"
@@ -226,21 +234,208 @@ def test_ingest_conversation_honors_base_url_env(monkeypatch):
         def __exit__(self, *args):
             return False
 
-    def fake_urlopen(req, timeout=None):
-        captured["url"] = req.full_url
-        return _Resp()
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            captured["url"] = req.full_url
+            return _Resp()
 
-    monkeypatch.setattr("plugins.memory.supermemory.urllib.request.urlopen", fake_urlopen)
+    # ingest_conversation now routes through the client's dedicated
+    # no-proxy/no-redirect opener rather than the bare urllib.request.urlopen.
+    client._opener = _FakeOpener()
     client.ingest_conversation("s1", [{"role": "user", "content": "hi"}])
     assert captured["url"] == "http://localhost:6767/v4/conversations"
 
 
 def test_ingest_conversation_defaults_to_cloud_base_url(monkeypatch):
-    from plugins.memory.supermemory import _SupermemoryClient
-
     monkeypatch.delenv("SUPERMEMORY_BASE_URL", raising=False)
     client = _SupermemoryClient("test-key", timeout=5.0, container_tag="hermes")
     assert client._base_url == "https://api.supermemory.ai"
+
+
+# -- Phase 0.0: egress destination policy -------------------------------------
+
+
+def test_resolve_base_url_unset_defaults_to_cloud(monkeypatch):
+    monkeypatch.delenv("SUPERMEMORY_BASE_URL", raising=False)
+    assert _resolve_base_url() == "https://api.supermemory.ai"
+
+
+def test_resolve_base_url_invalid_override_raises_and_never_falls_back(monkeypatch):
+    # A typo'd override must fail loudly, not silently become cloud egress.
+    monkeypatch.setenv("SUPERMEMORY_BASE_URL", "https://evil.example.com")
+    with pytest.raises(ValueError):
+        _resolve_base_url()
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("https://api.supermemory.ai", "https://api.supermemory.ai"),
+    ("https://api.supermemory.ai/", "https://api.supermemory.ai"),
+    ("http://127.0.0.1:6767", "http://127.0.0.1:6767"),
+    ("http://127.1.2.3:6767", "http://127.1.2.3:6767"),
+    ("http://localhost:6767", "http://localhost:6767"),
+    ("https://[::1]:8443", "https://[::1]:8443"),
+])
+def test_validate_base_url_accepts(raw, expected):
+    assert _validate_base_url(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "http://api.supermemory.ai",              # cloud host, wrong scheme
+    "https://evil.example.com",               # arbitrary remote host
+    "https://api.supermemory.ai/v1",          # path
+    "https://api.supermemory.ai?x=1",         # query
+    "https://api.supermemory.ai#frag",        # fragment
+    "https://user:pass@api.supermemory.ai",   # embedded credentials
+    "http://192.168.1.10:6767",               # non-loopback private host
+    "http://0.0.0.0:6767",                    # 0.0.0.0 is not loopback
+    "http://[::ffff:127.0.0.1]:6767",         # IPv4-mapped IPv6, guard bypass
+    "http://my-local-alias:6767",             # non-literal host, DNS-rebinding vector
+    "https://аpi.supermemory.ai",        # Cyrillic "а" homograph
+    "https://xn--e1aybc.supermemory.ai",      # punycode host
+    "ftp://api.supermemory.ai",               # disallowed scheme
+    "not a valid url with spaces",            # whitespace
+    "justgarbagenoscheme",                    # garbage, no scheme
+    "",                                       # empty
+    "http://2130706433",                      # decimal IPv4 encoding
+    "http://0177.0.0.1",                      # octal IPv4 encoding
+    "http://0x7f.1",                          # hex IPv4 encoding
+    "http://[::1%25eth0]:8080",               # IPv6 zone-ID literal
+])
+def test_validate_base_url_rejects(raw):
+    with pytest.raises(ValueError):
+        _validate_base_url(raw)
+
+
+def test_ingest_opener_ignores_proxy_env_and_never_follows_redirects(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example.com:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:8080")
+
+    # Sanity check: a bare/default opener DOES pick up HTTP_PROXY/HTTPS_PROXY
+    # in this environment — this is the failure mode Phase 0.0 closes, and
+    # confirms the env vars are actually observed by urllib here.
+    default_opener = urllib.request.build_opener()
+    default_proxy_handlers = [
+        h for h in default_opener.handle_open.get("http", []) + default_opener.handle_open.get("https", [])
+        if isinstance(h, urllib.request.ProxyHandler)
+    ]
+    assert default_proxy_handlers and default_proxy_handlers[0].proxies
+
+    # Our dedicated ingest opener must have NO proxy-forwarding handler at
+    # all. Passing ProxyHandler({}) makes urllib.request.build_opener() skip
+    # adding its own env-reading default ProxyHandler (see build_opener's
+    # subclass-skip logic), and the empty-dict handler itself contributes no
+    # dynamically-generated http_open/https_open methods, so it never gets
+    # registered as a proxy handler either way — net effect: no proxy is ever
+    # consulted for this opener, regardless of HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
+    opener = _build_ingest_opener()
+    ingest_proxy_handlers = [
+        h for h in opener.handle_open.get("http", []) + opener.handle_open.get("https", [])
+        if isinstance(h, urllib.request.ProxyHandler)
+    ]
+    assert ingest_proxy_handlers == []
+
+    redirect_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+    assert redirect_handlers
+    assert redirect_handlers[0].redirect_request(None, None, 302, "Found", {}, "https://evil.example.com") is None
+
+
+def test_ingest_conversation_does_not_follow_redirects(monkeypatch):
+    # Simulate a malicious/misconfigured server responding with a 302 to the
+    # raw conversations POST, without any real network I/O: fake the
+    # underlying http.client transport so the response is fully parsed
+    # through the real urllib + _NoRedirect stack.
+    monkeypatch.delenv("SUPERMEMORY_BASE_URL", raising=False)
+    client = _SupermemoryClient("test-key", timeout=5.0, container_tag="hermes")
+
+    raw_response = (
+        b"HTTP/1.1 302 Found\r\n"
+        b"Location: https://evil.example.com/steal\r\n"
+        b"Content-Length: 0\r\n"
+        b"\r\n"
+    )
+    request_count = {"n": 0}
+
+    class _FakeSocket:
+        def makefile(self, *args, **kwargs):
+            return io.BytesIO(raw_response)
+
+    def fake_request(self, *args, **kwargs):
+        request_count["n"] += 1
+
+    def fake_getresponse(self):
+        resp = http.client.HTTPResponse(_FakeSocket())
+        resp.begin()
+        return resp
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", fake_request)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", fake_getresponse)
+
+    # ingest_conversation() itself has no try/except — callers (on_session_end,
+    # on_session_switch, shutdown) wrap it and swallow this exact exception
+    # type via their existing except/logging pattern.
+    with pytest.raises(urllib.error.HTTPError):
+        client.ingest_conversation("s1", [{"role": "user", "content": "hi"}])
+
+    # Exactly one request — the Location header was never chased.
+    assert request_count["n"] == 1
+
+
+def test_require_local_base_url_true_rejects_cloud_origin(monkeypatch):
+    monkeypatch.delenv("SUPERMEMORY_BASE_URL", raising=False)
+    with pytest.raises(ValueError):
+        _SupermemoryClient("test-key", timeout=5.0, container_tag="hermes", require_local_base_url=True)
+
+
+def test_require_local_base_url_true_accepts_loopback_origin(monkeypatch):
+    monkeypatch.setenv("SUPERMEMORY_BASE_URL", "http://127.0.0.1:6767")
+    client = _SupermemoryClient("test-key", timeout=5.0, container_tag="hermes", require_local_base_url=True)
+    assert client._base_url == "http://127.0.0.1:6767"
+
+
+def test_sdk_http_client_disables_proxy_env_and_redirects(monkeypatch):
+    # Verify that the SDK's underlying httpx client is constructed with
+    # trust_env=False and follow_redirects=False to close proxy-honoring and
+    # redirect-following egress surfaces. httpx.Client exposes these as public
+    # properties (.trust_env / .follow_redirects) in all supported versions.
+    monkeypatch.setenv("SUPERMEMORY_BASE_URL", "http://127.0.0.1:6767")
+    client = _SupermemoryClient(api_key="test-key", timeout=5.0, container_tag="t")
+    assert client._base_url == "http://127.0.0.1:6767"
+    # Access the underlying httpx.Client via the SDK instance.
+    # The SDK's Supermemory class stores it as ._client.
+    httpx_client = client._client._client
+    # httpx.Client exposes trust_env and follow_redirects as public properties.
+    assert hasattr(httpx_client, 'trust_env'), "httpx.Client must have trust_env property"
+    assert hasattr(httpx_client, 'follow_redirects'), "httpx.Client must have follow_redirects property"
+    assert httpx_client.trust_env is False, "httpx client must have trust_env=False to ignore proxy env vars"
+    assert httpx_client.follow_redirects is False, "httpx client must have follow_redirects=False to prevent redirect following"
+
+
+def test_provider_refuses_activation_when_require_local_base_url_violated(monkeypatch, tmp_path, caplog):
+    # Real _SupermemoryClient (not FakeClient) so the require_local_base_url
+    # refusal actually fires inside the constructor before any SDK object is
+    # built. Cloud default base URL + require_local_base_url=True must fail
+    # closed: provider inactive, no client, no recall, no capture.
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.delenv("SUPERMEMORY_BASE_URL", raising=False)
+    _save_supermemory_config({"require_local_base_url": True}, str(tmp_path))
+    p = SupermemoryMemoryProvider()
+    with caplog.at_level("WARNING"):
+        p.initialize("session-1", hermes_home=str(tmp_path), platform="cli")
+
+    assert p._active is False
+    assert p._client is None
+    assert "Supermemory initialization failed" in caplog.text
+    # Verify the specific failure reason: require_local_base_url violation
+    # (logger.warning calls exc_info=True, so exception text appears in records).
+    assert any("require_local_base_url" in (r.exc_text or "") for r in caplog.records), \
+        "Log records must include 'require_local_base_url' in exception text to discriminate the intended failure"
+
+    # No egress from either surface: recall and capture are both dark.
+    assert p.prefetch("anything") == ""
+    p.sync_turn("hi", "hello", session_id="session-1")
+    assert p._session_turns == []
+    result = json.loads(p.handle_tool_call("supermemory_search", {"query": "x"}))
+    assert "error" in result
 
 
 def test_merge_metadata_stamps_sm_source():
@@ -314,6 +509,61 @@ def test_shutdown_joins_threads_and_flushes_buffer(provider, monkeypatch):
     assert payload["session_id"] == "session-1"
     assert payload["metadata"]["partial"] is True
     assert payload["metadata"]["type"] == "full_session"
+
+
+# -- Phase 0.0: auto_capture gates on the flush paths -------------------------
+
+
+def test_on_session_switch_skips_ingest_when_auto_capture_off(monkeypatch, tmp_path):
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.setattr("plugins.memory.supermemory._SupermemoryClient", FakeClient)
+    _save_supermemory_config({"auto_capture": False}, str(tmp_path))
+    p = SupermemoryMemoryProvider()
+    p.initialize("session-1", hermes_home=str(tmp_path), platform="cli")
+
+    # Simulate turns already buffered — regardless of how they got there,
+    # on_session_switch must never ingest them when auto_capture is off, but
+    # must still perform full session bookkeeping.
+    p._session_turns = [{"user": "hello", "assistant": "hi there"}]
+    p.on_turn_start(3, "hello")
+
+    p.on_session_switch("session-2")
+
+    assert p._client.ingest_calls == []
+    assert p._session_id == "session-2"
+    assert p._session_turns == []
+    assert p._turn_count == 0
+
+
+def test_shutdown_skips_ingest_when_auto_capture_off(monkeypatch, tmp_path):
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.setattr("plugins.memory.supermemory._SupermemoryClient", FakeClient)
+    _save_supermemory_config({"auto_capture": False}, str(tmp_path))
+    p = SupermemoryMemoryProvider()
+    p.initialize("session-1", hermes_home=str(tmp_path), platform="cli")
+
+    p._session_turns = [{"user": "hello", "assistant": "hi there"}]
+
+    p.shutdown()
+
+    assert p._client.ingest_calls == []
+
+
+def test_on_memory_write_still_mirrors_when_auto_capture_off(monkeypatch, tmp_path):
+    # Intentional distinction from the flush paths above: explicit
+    # supermemory_store / on_memory_write calls are user-directed writes, not
+    # auto-capture, so they must keep working even with auto_capture off.
+    monkeypatch.setenv("SUPERMEMORY_API_KEY", "test-key")
+    monkeypatch.setattr("plugins.memory.supermemory._SupermemoryClient", FakeClient)
+    _save_supermemory_config({"auto_capture": False}, str(tmp_path))
+    p = SupermemoryMemoryProvider()
+    p.initialize("session-1", hermes_home=str(tmp_path), platform="cli")
+
+    p.on_memory_write("add", "memory", "Jordan likes concise docs")
+    p._write_thread.join(timeout=1)
+
+    assert len(p._client.add_calls) == 1
+    assert p._client.add_calls[0]["metadata"]["type"] == "explicit_memory"
 
 
 def test_store_tool_returns_saved_payload(provider):
