@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 from agent.memory_provider import MemoryProvider
 from agent.memory_manager import MemoryManager, inject_memory_provider_tools
+from agent.memory_recall import PrefetchBatch, PrefetchRequest, RecallCandidate
 
 # ---------------------------------------------------------------------------
 # Concrete test provider
@@ -107,6 +108,75 @@ class BlockingPrefetchProvider(FakeMemoryProvider):
         self.started.set()
         self.release.wait(timeout=5.0)
         return self._prefetch_result
+
+
+class StructuredMemoryProvider(FakeMemoryProvider):
+    """External provider implementing the Phase 2 typed ``prefetch_structured`` ABI.
+
+    ``batch_factory`` is called with the built ``PrefetchRequest`` and must
+    return a ``PrefetchBatch`` or ``None`` (None falls back to the legacy
+    ``prefetch()`` path, exercised via the inherited ``FakeMemoryProvider``
+    behavior/``_prefetch_result``).
+    """
+
+    def __init__(self, name="external", batch_factory=None):
+        super().__init__(name=name)
+        self.structured_requests = []
+        self._batch_factory = batch_factory or (lambda request: None)
+
+    def prefetch_structured(self, request):
+        self.structured_requests.append(request)
+        return self._batch_factory(request)
+
+
+class BlockingStructuredProvider(FakeMemoryProvider):
+    """External provider whose prefetch_structured call blocks until released."""
+
+    def __init__(self, name="external"):
+        super().__init__(name=name)
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.structured_requests = []
+
+    def prefetch_structured(self, request):
+        self.structured_requests.append(request)
+        self.started.set()
+        self.release.wait(timeout=5.0)
+        return PrefetchBatch(
+            provider=self.name,
+            candidates=(),
+            provider_status="ok",
+            diagnostics={},
+        )
+
+
+def _candidate(**overrides):
+    """Build a valid RecallCandidate with sane defaults, override as needed."""
+    base = dict(
+        provider="external",
+        text="t",
+        item_id=None,
+        source_system=None,
+        source_ref=None,
+        source_hash=None,
+        observed_at=None,
+        verified_at=None,
+        expires_at=None,
+        scope_kind="unknown",
+        project_id=None,
+        repo_id=None,
+        profile_id=None,
+        authority="advisory_recall",
+        currentness="unknown",
+        lifecycle_status="active",
+        superseded_by=(),
+        contradiction_ids=(),
+        sensitivity="normal",
+        similarity=None,
+        section_kind="semantic_recall",
+    )
+    base.update(overrides)
+    return RecallCandidate(**base)
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +539,258 @@ class TestMemoryManager:
 
         result = mgr.build_system_prompt()
         assert result == "works fine"
+
+
+class TestPhase2TypedABI:
+    """Phase 2 — typed ABI, request envelope, and global budget.
+
+    Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+    section "4. Runtime ABI" + "Phase 2 — typed ABI, request envelope,
+    and global budget". Maps to the implementation spec's 13 required
+    tests (items not covered here are covered in
+    tests/agent/test_memory_recall.py, tests/agent/test_turn_context.py,
+    tests/agent/test_recall_injection_characterization.py, and the
+    pre-existing tests/agent/test_memory_skill_scaffolding.py).
+    """
+
+    # -- 1. Legacy string provider still injects as advisory ----------------
+
+    def test_legacy_string_provider_still_injects_as_advisory(self):
+        mgr = MemoryManager()
+        external = FakeMemoryProvider("external")
+        external._prefetch_result = "synthetic legacy recall text"
+        mgr.add_provider(external)
+
+        result = mgr.prefetch_all("query")
+        assert "synthetic legacy recall text" in result
+        assert external.prefetch_queries == ["query"]
+
+    # -- 2. Structured provider path works -----------------------------------
+
+    def test_structured_provider_path_renders_ordered_candidates(self):
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external",
+                candidates=(
+                    _candidate(text="synthetic-fact-first"),
+                    _candidate(text="synthetic-fact-second"),
+                ),
+                provider_status="ok",
+                diagnostics={"count": 2},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result.index("synthetic-fact-first") < result.index("synthetic-fact-second")
+        # Legacy prefetch() must never be called on the structured path.
+        assert provider.prefetch_queries == []
+
+    # -- 3. Structured empty-ok -> "" AND legacy prefetch NOT called ---------
+
+    def test_structured_empty_ok_never_falls_back_to_legacy(self):
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external", candidates=(), provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        provider._prefetch_result = "LEGACY TEXT MUST NOT APPEAR"
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result == ""
+        assert provider.prefetch_queries == []  # legacy prefetch() never called
+
+    # -- 4. Structured error/timeout status -> "" and no legacy fallback -----
+
+    @pytest.mark.parametrize("status", ["error", "timeout"])
+    def test_structured_error_or_timeout_status_never_falls_back(self, status):
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external",
+                candidates=(_candidate(text="should never surface"),),
+                provider_status=status,
+                diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        provider._prefetch_result = "LEGACY TEXT MUST NOT APPEAR"
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result == ""
+        assert provider.prefetch_queries == []
+
+    # -- 5. Builtin provider byte-identical + outside the budget -------------
+
+    def test_builtin_provider_output_is_outside_the_budget(self):
+        mgr = MemoryManager(max_items=8, max_chars=6000)
+        builtin = FakeMemoryProvider("builtin")
+        # Bigger than max_chars on its own — must survive whole because the
+        # builtin path never goes through apply_budget.
+        builtin._prefetch_result = "B" * 10000
+        mgr.add_provider(builtin)
+
+        result = mgr.prefetch_all("query")
+        assert result == "B" * 10000
+        assert len(result) > mgr._max_chars
+
+    def test_builtin_provider_prefetch_all_byte_identical(self):
+        """Pre-existing behavior (test_prefetch_merges_results) still holds."""
+        mgr = MemoryManager()
+        p1 = FakeMemoryProvider("builtin")
+        p1._prefetch_result = "Memory from builtin"
+        p2 = FakeMemoryProvider("external")
+        p2._prefetch_result = "Memory from external"
+        mgr.add_provider(p1)
+        mgr.add_provider(p2)
+
+        result = mgr.prefetch_all("what do you know?")
+        assert "Memory from builtin" in result
+        assert "Memory from external" in result
+        assert p1.prefetch_queries == ["what do you know?"]
+        assert p2.prefetch_queries == ["what do you know?"]
+
+    # -- 6. Timeout/stuck-thread map bounds the structured path too ---------
+
+    def test_structured_provider_timeout_then_skipped_while_stuck(self):
+        mgr = MemoryManager(external_prefetch_timeout=0.01)
+        builtin = FakeMemoryProvider("builtin")
+        builtin._prefetch_result = "builtin memory"
+        external = BlockingStructuredProvider("hy-memory")
+        mgr.add_provider(builtin)
+        mgr.add_provider(external)
+
+        started = time.monotonic()
+        result = mgr.prefetch_all("query")
+        elapsed = time.monotonic() - started
+
+        assert result == "builtin memory"
+        assert elapsed < 0.5
+        assert external.started.wait(timeout=1.0)
+        assert len(external.structured_requests) == 1
+
+        # Next turn: still stuck (release not set yet) -> skipped, no new call.
+        started = time.monotonic()
+        result = mgr.prefetch_all("query 2")
+        elapsed = time.monotonic() - started
+        assert result == "builtin memory"
+        assert elapsed < 0.2
+        assert len(external.structured_requests) == 1
+
+        external.release.set()
+        deadline = time.monotonic() + 1.0
+        while (
+            external.name in mgr._external_prefetch_threads
+            and mgr._external_prefetch_threads[external.name].is_alive()
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        # Third turn: the stuck call has returned; a fresh call is made.
+        result = mgr.prefetch_all("query 3")
+        assert len(external.structured_requests) == 2
+        assert external.name not in mgr._external_prefetch_threads
+
+    # -- 7. session_id / turn_number reach the provider ----------------------
+
+    def test_session_id_and_turn_number_flow_into_prefetch_request(self):
+        captured = {}
+
+        def _make_batch(request):
+            captured["request"] = request
+            return PrefetchBatch(
+                provider="external", candidates=(), provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("query", session_id="sess-42", turn_number=7)
+
+        request = captured["request"]
+        assert isinstance(request, PrefetchRequest)
+        assert request.session_id == "sess-42"
+        assert request.turn_number == 7
+        assert request.query == "query"
+
+    def test_runtime_context_bound_at_initialize_all_reaches_request(self):
+        captured = {}
+
+        def _make_batch(request):
+            captured["request"] = request
+            return PrefetchBatch(
+                provider="external", candidates=(), provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+        mgr.initialize_all(
+            session_id="sess-1",
+            platform="telegram",
+            agent_identity="coder",
+            agent_workspace="hermes",
+        )
+
+        mgr.prefetch_all("query", session_id="sess-1", turn_number=1)
+
+        request = captured["request"]
+        assert request.platform == "telegram"
+        assert request.agent_identity == "coder"
+        assert request.agent_workspace == "hermes"
+        # project_id/repo_id were never supplied -> stay None, fail closed.
+        assert request.project_id is None
+        assert request.repo_id is None
+
+    # -- 8. Non-string message -> recall skipped -----------------------------
+
+    def test_non_string_query_is_not_attempted(self):
+        """prefetch_all only accepts str; turn_context is what converts a
+        non-string user message to "" before calling it (see
+        tests/agent/test_turn_context.py for that call-site coverage)."""
+        mgr = MemoryManager()
+        provider = FakeMemoryProvider("external")
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("")
+        assert result == ""
+        assert provider.prefetch_queries == []
+
+    # -- 10. Budget: 20 candidates across sections -> <= 8 items, <= 6000 chars
+
+    def test_budget_caps_twenty_structured_candidates(self):
+        def _make_batch(request):
+            candidates = tuple(
+                _candidate(text=f"synthetic-fact-{i}: some recalled detail")
+                for i in range(20)
+            )
+            return PrefetchBatch(
+                provider="external", candidates=candidates, provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager(max_items=8, max_chars=6000)
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result.count("synthetic-fact-") <= 8
+        assert len(result) <= 6000
+
+    def test_budget_truncates_oversized_legacy_blob(self):
+        mgr = MemoryManager(max_items=8, max_chars=6000)
+        provider = FakeMemoryProvider("external")
+        provider._prefetch_result = "L" * 10000
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result == "L" * 6000
 
 
 class TestPluginMemoryDiscovery:

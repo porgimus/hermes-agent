@@ -275,6 +275,64 @@ def test_no_review_when_memory_disabled():
     assert ctx.should_review_memory is False
 
 
+class _RecordingMemoryManager:
+    """Records prefetch_all()/on_turn_start() call args, no real recall logic."""
+
+    def __init__(self):
+        self.prefetch_calls = []
+        self.turn_start_calls = []
+
+    def on_turn_start(self, turn_number, message, **kwargs):
+        self.turn_start_calls.append((turn_number, message))
+
+    def prefetch_all(self, query, *, session_id="", turn_number=0):
+        self.prefetch_calls.append(
+            {"query": query, "session_id": session_id, "turn_number": turn_number}
+        )
+        return ""
+
+
+def test_prefetch_all_receives_session_id_and_turn_number():
+    """Phase 2 typed-ABI: the :607 call site must pass agent.session_id and
+    agent._user_turn_count through to MemoryManager.prefetch_all (needed to
+    build a PrefetchRequest). Previously prefetch_all() was called with
+    neither — a known defect fixed alongside the typed ABI."""
+    agent = _FakeAgent()
+    agent.session_id = "sess-xyz"
+    manager = _RecordingMemoryManager()
+    agent._memory_manager = manager
+
+    _build(agent)
+
+    assert len(manager.prefetch_calls) == 1
+    call = manager.prefetch_calls[0]
+    assert call["session_id"] == "sess-xyz"
+    assert call["turn_number"] == agent._user_turn_count == 1
+    assert call["query"] == "hello"
+
+
+def test_prefetch_all_not_called_for_non_string_message():
+    """Non-string user content must never reach prefetch_all as a query —
+    turn_context converts it to "" (existing safe-skip behavior, preserved
+    here rather than adding a flattener).
+
+    ``original_user_message`` (what the prefetch call site actually reads)
+    is driven from ``persist_user_message`` when set (see turn_context.py
+    ``original_user_message = persist_user_message if persist_user_message
+    is not None else user_message``) — overridden here rather than
+    ``user_message`` itself so the plain-string log-preview path used
+    elsewhere in the prologue is unaffected by this fixture.
+    """
+    agent = _FakeAgent()
+    manager = _RecordingMemoryManager()
+    agent._memory_manager = manager
+
+    _build(agent, persist_user_message=[{"type": "text", "text": "hi"}])
+
+    assert len(manager.prefetch_calls) == 1
+    assert manager.prefetch_calls[0]["query"] == ""
+
+
 def test_ensure_db_session_runs_after_system_prompt_restore():
     """Regression for #45499.
 

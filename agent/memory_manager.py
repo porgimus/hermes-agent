@@ -34,6 +34,16 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.memory_provider import MemoryProvider
+from agent.memory_recall import (
+    DEFAULT_MAX_CHARS,
+    DEFAULT_MAX_ITEMS,
+    PLACEMENT_POLICY_ID,
+    RUNTIME_POLICY_ID,
+    PrefetchBatch,
+    PrefetchRequest,
+    apply_budget,
+    wrap_legacy_string,
+)
 from agent.skill_commands import extract_user_instruction_from_skill_message
 from tools.registry import tool_error
 
@@ -393,7 +403,13 @@ class MemoryManager:
     provider is allowed.  Failures in one provider never block the other.
     """
 
-    def __init__(self, *, external_prefetch_timeout: Optional[float] = None) -> None:
+    def __init__(
+        self,
+        *,
+        external_prefetch_timeout: Optional[float] = None,
+        max_items: int = DEFAULT_MAX_ITEMS,
+        max_chars: int = DEFAULT_MAX_CHARS,
+    ) -> None:
         self._providers: List[MemoryProvider] = []
         self._tool_to_provider: Dict[str, MemoryProvider] = {}
         self._has_external: bool = False  # True once a non-builtin provider is added
@@ -404,8 +420,35 @@ class MemoryManager:
         )
         if self._external_prefetch_timeout <= 0:
             raise ValueError("external_prefetch_timeout must be positive")
+        if max_items <= 0:
+            raise ValueError("max_items must be positive")
+        if max_chars <= 0:
+            raise ValueError("max_chars must be positive")
         self._external_prefetch_threads: Dict[str, threading.Thread] = {}
         self._external_prefetch_lock = threading.Lock()
+
+        # Phase 2 typed ABI — policy identity is bound once here, never a
+        # per-request field (see agent/memory_recall.py: PrefetchRequest).
+        # Config wiring for max_items/max_chars is Phase 3; these are
+        # constructor defaults only — no config reads, no env vars.
+        self._runtime_policy_id = RUNTIME_POLICY_ID
+        self._placement_policy_id = PLACEMENT_POLICY_ID
+        self._max_items = max_items
+        self._max_chars = max_chars
+
+        # Runtime-context binding: captured at initialize_all() (the
+        # manager's existing provider-initialization entry point, called
+        # from agent_init.py with platform/agent_identity/agent_workspace
+        # kwargs already threaded through to provider.initialize()). Stay
+        # at these safe empty/None defaults if initialize_all() is never
+        # called (e.g. a manager built directly in a test) or omits them.
+        # project_id/repo_id are never guessed from cwd/git/free text —
+        # only set from explicitly supplied, validated runtime metadata.
+        self._runtime_platform: str = ""
+        self._runtime_agent_identity: str = ""
+        self._runtime_agent_workspace: str = ""
+        self._runtime_project_id: Optional[str] = None
+        self._runtime_repo_id: Optional[str] = None
         # Background executor for end-of-turn sync/prefetch. Lazily created on
         # first use so the common builtin-only path spawns no extra threads.
         # A single worker serializes a provider's writes (turn N must land
@@ -547,19 +590,46 @@ class MemoryManager:
         """
         return extract_user_instruction_from_skill_message(text)
 
-    def prefetch_all(self, query: str, *, session_id: str = "") -> str:
+    def prefetch_all(
+        self, query: str, *, session_id: str = "", turn_number: int = 0
+    ) -> str:
         """Collect prefetch context from all providers.
 
         Returns merged context text labeled by provider. Empty providers
         are skipped. Failures in one provider don't block others.
+
+        The builtin provider prefetches inline, byte-identically to
+        before, and sits entirely OUTSIDE the external budget. The
+        (single) external provider prefers its typed
+        ``prefetch_structured()`` ABI when implemented — running inside
+        the same bounded-thread/stuck-provider machinery legacy prefetch
+        always used (see ``_run_bounded_provider_call``) — and falls back
+        to the legacy ``prefetch()`` string, wrapped as one advisory
+        section, only when the provider returns ``None`` (does not
+        implement the structured ABI). A structured empty-ok result NEVER
+        falls back to legacy; a structured error/timeout NEVER injects
+        partial legacy text. Either way the external contribution passes
+        through ONE global item/char budget (``agent.memory_recall.
+        apply_budget``) before being merged in. ``prefetch_all()``'s
+        return type is unchanged (a string) so ``conversation_loop.py``
+        needs no structural change.
         """
         clean_query = self._strip_skill_scaffolding(query)
         if not clean_query:
             return ""
         parts = []
+        diag = {"external_status": "n/a", "external_items": 0, "external_excluded": 0}
         for provider in self._providers:
             try:
-                result = self._prefetch_provider(provider, clean_query, session_id=session_id)
+                if provider.name == "builtin":
+                    result = provider.prefetch(clean_query, session_id=session_id)
+                else:
+                    result, diag = self._prefetch_external(
+                        provider,
+                        clean_query,
+                        session_id=session_id,
+                        turn_number=turn_number,
+                    )
                 if result and result.strip():
                     # Detect a pre-wrapped/fenced provider result HERE, while
                     # provider identity is still known — by the time this is
@@ -584,39 +654,62 @@ class MemoryManager:
                     "Memory provider '%s' prefetch failed (non-fatal): %s",
                     provider.name, e,
                 )
+        # Aggregate counts only — no memory text, no query text.
+        logger.debug(
+            "Memory prefetch complete (external_status=%s, external_items=%d, "
+            "external_excluded=%d)",
+            diag["external_status"], diag["external_items"], diag["external_excluded"],
+        )
         return "\n\n".join(parts)
 
-    def _prefetch_provider(
-        self, provider: MemoryProvider, query: str, *, session_id: str = ""
-    ) -> str:
-        if provider.name == "builtin":
-            return provider.prefetch(query, session_id=session_id)
+    def _run_bounded_provider_call(
+        self, provider_name: str, fn: Callable[[], Any]
+    ) -> "tuple[str, Any]":
+        """Run ``fn()`` bounded by the external prefetch timeout.
 
-        result_box: Dict[str, str] = {}
+        Generalized bounded-thread/stuck-provider machinery shared by
+        every external provider call (legacy ``prefetch()`` and the
+        structured ``prefetch_structured()`` path alike) — a daemon
+        thread, ``join(self._external_prefetch_timeout)``, and the
+        per-provider ``_external_prefetch_threads`` map that skips the
+        provider while a previous stuck call is still alive.
+
+        Returns ``(outcome, value)``:
+          - ``"ok"``      — ``value`` is ``fn()``'s return value.
+          - ``"error"``   — ``value`` is the exception ``fn()`` raised.
+          - ``"timeout"`` — ``value`` is ``None``; this call's thread did
+            not finish within the bounded wait (stays marked stuck; the
+            NEXT call for this provider will see ``"stuck"`` until it
+            eventually returns).
+          - ``"stuck"``   — ``value`` is ``None``; a PREVIOUS call for
+            this provider is still running, so this turn is skipped
+            without starting a new thread.
+        """
+        result_box: Dict[str, Any] = {}
         error_box: Dict[str, Exception] = {}
 
         def _run() -> None:
             try:
-                result_box["value"] = provider.prefetch(query, session_id=session_id) or ""
-            except Exception as exc:  # pragma: no cover - re-raised by caller
+                result_box["value"] = fn()
+            except Exception as exc:
                 error_box["value"] = exc
 
         thread = threading.Thread(
             target=_run,
             daemon=True,
-            name=f"memory-prefetch-{provider.name}",
+            name=f"memory-prefetch-{provider_name}",
         )
         with self._external_prefetch_lock:
-            existing = self._external_prefetch_threads.get(provider.name)
+            existing = self._external_prefetch_threads.get(provider_name)
             if existing is not None:
                 if existing.is_alive():
                     logger.debug(
                         "Memory provider '%s' prefetch is still running; skipping this turn",
-                        provider.name,
+                        provider_name,
                     )
-                    return ""
-                self._external_prefetch_threads.pop(provider.name, None)
-            self._external_prefetch_threads[provider.name] = thread
+                    return "stuck", None
+                self._external_prefetch_threads.pop(provider_name, None)
+            self._external_prefetch_threads[provider_name] = thread
             thread.start()
 
         thread.join(self._external_prefetch_timeout)
@@ -624,17 +717,104 @@ class MemoryManager:
             logger.warning(
                 "Memory provider '%s' prefetch timed out after %.1fs; skipping it until "
                 "the stuck call returns",
-                provider.name,
+                provider_name,
                 self._external_prefetch_timeout,
             )
-            return ""
+            return "timeout", None
 
         with self._external_prefetch_lock:
-            if self._external_prefetch_threads.get(provider.name) is thread:
-                self._external_prefetch_threads.pop(provider.name, None)
+            if self._external_prefetch_threads.get(provider_name) is thread:
+                self._external_prefetch_threads.pop(provider_name, None)
         if error_box:
-            raise error_box["value"]
-        return result_box.get("value", "")
+            return "error", error_box["value"]
+        return "ok", result_box.get("value")
+
+    def _prefetch_external(
+        self,
+        provider: MemoryProvider,
+        query: str,
+        *,
+        session_id: str = "",
+        turn_number: int = 0,
+    ) -> "tuple[str, Dict[str, int]]":
+        """Prefetch the (single) external provider: structured-preferred, bounded.
+
+        Returns ``(rendered_text, diagnostics)``. ``rendered_text`` is
+        ``""`` on every failure path (stuck/timeout/error/provider-
+        reported error-or-timeout) — never a partial legacy fallback
+        after a structured failure, and never raised past this method.
+        ``diagnostics`` holds aggregate counts only.
+        """
+        request = PrefetchRequest(
+            query=query,
+            session_id=session_id,
+            turn_number=turn_number,
+            platform=self._runtime_platform,
+            agent_identity=self._runtime_agent_identity,
+            agent_workspace=self._runtime_agent_workspace,
+            project_id=self._runtime_project_id,
+            repo_id=self._runtime_repo_id,
+            max_items=self._max_items,
+            max_chars=self._max_chars,
+        )
+
+        def _call() -> Any:
+            batch = provider.prefetch_structured(request)
+            if isinstance(batch, PrefetchBatch):
+                return batch
+            if batch is not None:
+                # ABI non-conformance is a provider bug worth a loud,
+                # specific signal — not a silent generic failure.
+                raise TypeError(
+                    f"prefetch_structured() must return PrefetchBatch or None, "
+                    f"got {type(batch).__name__}"
+                )
+            return provider.prefetch(query, session_id=session_id) or ""
+
+        outcome, value = self._run_bounded_provider_call(provider.name, _call)
+
+        if outcome == "error":
+            # Preserve the pre-Phase-2 observability: the provider exception
+            # used to surface via prefetch_all's except/debug log.
+            logger.debug(
+                "Memory provider '%s' prefetch failed (non-fatal): %s",
+                provider.name, value,
+            )
+            return "", {"external_status": "error", "external_items": 0, "external_excluded": 0}
+        if outcome in ("timeout", "stuck"):
+            return "", {"external_status": "timeout", "external_items": 0, "external_excluded": 0}
+
+        # outcome == "ok"
+        if isinstance(value, PrefetchBatch):
+            if value.provider_status != "ok":
+                # Provider-reported error/timeout — fail empty, never
+                # inject partial legacy text.
+                return "", {
+                    "external_status": value.provider_status,
+                    "external_items": 0,
+                    "external_excluded": 0,
+                }
+            # PHASE 3 GATE DEPENDENCY (deliberate, do not ship enforce without
+            # it): candidates flow to the model UNGATED here — no
+            # sensitivity/lifecycle/scope/provenance filtering exists until
+            # Phase 3's evaluate_candidates() is wired in at exactly this
+            # point. The only in-tree provider gains prefetch_structured() in
+            # the same Phase 3 slice as the gate, so no ungated structured
+            # path exists in production between the phases.
+            texts = [c.text for c in value.candidates]
+        else:
+            legacy_text = value or ""
+            if not legacy_text.strip():
+                return "", {"external_status": "ok", "external_items": 0, "external_excluded": 0}
+            texts = [wrap_legacy_string(provider.name, legacy_text).text]
+
+        kept, excluded = apply_budget(texts, self._max_items, self._max_chars)
+        rendered = "\n\n".join(kept)
+        return rendered, {
+            "external_status": "ok",
+            "external_items": len(kept),
+            "external_excluded": excluded,
+        }
 
     def queue_prefetch_all(self, query: str, *, session_id: str = "") -> None:
         """Queue background prefetch on all providers for the next turn.
@@ -1269,10 +1449,28 @@ class MemoryManager:
         Automatically injects ``hermes_home`` into *kwargs* so that every
         provider can resolve profile-scoped storage paths without importing
         ``get_hermes_home()`` themselves.
+
+        This is also the manager's runtime-context binding point (Phase 2
+        typed ABI): ``platform`` / ``agent_identity`` / ``agent_workspace``
+        arrive here as the same kwargs already threaded through to
+        ``provider.initialize()`` (see agent_init.py), and are captured
+        once for building this session's ``PrefetchRequest``s. Optional
+        ``project_id`` / ``repo_id`` are captured only when explicitly
+        supplied here — never guessed from cwd/git/free text — and stay
+        None otherwise, so project/repo-scoped candidates fail closed.
         """
         if "hermes_home" not in kwargs:
             from hermes_constants import get_hermes_home
             kwargs["hermes_home"] = str(get_hermes_home())
+
+        self._runtime_platform = str(kwargs.get("platform") or "")
+        self._runtime_agent_identity = str(kwargs.get("agent_identity") or "")
+        self._runtime_agent_workspace = str(kwargs.get("agent_workspace") or "")
+        _project_id = kwargs.get("project_id")
+        self._runtime_project_id = _project_id if isinstance(_project_id, str) else None
+        _repo_id = kwargs.get("repo_id")
+        self._runtime_repo_id = _repo_id if isinstance(_repo_id, str) else None
+
         for provider in self._providers:
             try:
                 provider.initialize(session_id=session_id, **kwargs)
