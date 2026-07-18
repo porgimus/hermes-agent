@@ -388,13 +388,29 @@ def scope_matches(request: PrefetchRequest, candidate: RecallCandidate) -> bool:
             return False
     if candidate.scope_kind == "unknown":
         return False
-    if (
-        candidate.scope_kind == "cross_agent"
-        and candidate.project_id is None
-        and candidate.repo_id is None
-    ):
+    if candidate.scope_kind in ("session", "user", "profile"):
+        # No comparable ABI fields exist for these kinds — structurally
+        # unenforceable, so they fail closed (mirrors the evaluator's
+        # contract-validation rejection; this function is self-sufficiently
+        # fail-closed rather than relying on the caller to pre-filter).
+        return False
+    if candidate.scope_kind == "cross_agent":
+        # The plan's ONLY explicitly-allowed unpinned global scope. Pins,
+        # when present, were already verified above.
         return True
-    return True
+    if candidate.scope_kind in ("project", "repo", "cross_project"):
+        # Pinned kinds require their pin (kind-vs-pin consistency): an
+        # unpinned "project"/"repo" candidate is inconsistent metadata, and
+        # an unpinned "cross_project" candidate has no defined matching
+        # semantics yet (Phase 4 adversarial-review blocker: the old
+        # unconditional fallthrough admitted it into EVERY project). All
+        # fail closed without a verified pin.
+        if candidate.scope_kind == "project":
+            return candidate.project_id is not None
+        if candidate.scope_kind == "repo":
+            return candidate.repo_id is not None
+        return candidate.project_id is not None or candidate.repo_id is not None
+    return False
 
 
 def apply_budget(
