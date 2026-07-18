@@ -1,14 +1,18 @@
 """Tests for the memory provider interface, manager, and builtin provider."""
 
 import json
+import os
+import stat
 import threading
 import time
 import pytest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from agent.memory_provider import MemoryProvider
 from agent.memory_manager import MemoryManager, inject_memory_provider_tools
+from agent.memory_recall import PrefetchBatch, PrefetchRequest, RecallCandidate
 
 # ---------------------------------------------------------------------------
 # Concrete test provider
@@ -107,6 +111,75 @@ class BlockingPrefetchProvider(FakeMemoryProvider):
         self.started.set()
         self.release.wait(timeout=5.0)
         return self._prefetch_result
+
+
+class StructuredMemoryProvider(FakeMemoryProvider):
+    """External provider implementing the Phase 2 typed ``prefetch_structured`` ABI.
+
+    ``batch_factory`` is called with the built ``PrefetchRequest`` and must
+    return a ``PrefetchBatch`` or ``None`` (None falls back to the legacy
+    ``prefetch()`` path, exercised via the inherited ``FakeMemoryProvider``
+    behavior/``_prefetch_result``).
+    """
+
+    def __init__(self, name="external", batch_factory=None):
+        super().__init__(name=name)
+        self.structured_requests = []
+        self._batch_factory = batch_factory or (lambda request: None)
+
+    def prefetch_structured(self, request):
+        self.structured_requests.append(request)
+        return self._batch_factory(request)
+
+
+class BlockingStructuredProvider(FakeMemoryProvider):
+    """External provider whose prefetch_structured call blocks until released."""
+
+    def __init__(self, name="external"):
+        super().__init__(name=name)
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.structured_requests = []
+
+    def prefetch_structured(self, request):
+        self.structured_requests.append(request)
+        self.started.set()
+        self.release.wait(timeout=5.0)
+        return PrefetchBatch(
+            provider=self.name,
+            candidates=(),
+            provider_status="ok",
+            diagnostics={},
+        )
+
+
+def _candidate(**overrides):
+    """Build a valid RecallCandidate with sane defaults, override as needed."""
+    base = dict(
+        provider="external",
+        text="t",
+        item_id=None,
+        source_system=None,
+        source_ref=None,
+        source_hash=None,
+        observed_at=None,
+        verified_at=None,
+        expires_at=None,
+        scope_kind="unknown",
+        project_id=None,
+        repo_id=None,
+        profile_id=None,
+        authority="advisory_recall",
+        currentness="unknown",
+        lifecycle_status="active",
+        superseded_by=(),
+        contradiction_ids=(),
+        sensitivity="normal",
+        similarity=None,
+        section_kind="semantic_recall",
+    )
+    base.update(overrides)
+    return RecallCandidate(**base)
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +542,515 @@ class TestMemoryManager:
 
         result = mgr.build_system_prompt()
         assert result == "works fine"
+
+
+class TestPhase2TypedABI:
+    """Phase 2 — typed ABI, request envelope, and global budget.
+
+    Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+    section "4. Runtime ABI" + "Phase 2 — typed ABI, request envelope,
+    and global budget". Maps to the implementation spec's 13 required
+    tests (items not covered here are covered in
+    tests/agent/test_memory_recall.py, tests/agent/test_turn_context.py,
+    tests/agent/test_recall_injection_characterization.py, and the
+    pre-existing tests/agent/test_memory_skill_scaffolding.py).
+    """
+
+    # -- 1. Legacy string provider still injects as advisory ----------------
+
+    def test_legacy_string_provider_still_injects_as_advisory(self):
+        mgr = MemoryManager()
+        external = FakeMemoryProvider("external")
+        external._prefetch_result = "synthetic legacy recall text"
+        mgr.add_provider(external)
+
+        result = mgr.prefetch_all("query")
+        assert "synthetic legacy recall text" in result
+        assert external.prefetch_queries == ["query"]
+
+    # -- 2. Structured provider path works -----------------------------------
+
+    def test_structured_provider_path_renders_ordered_candidates(self):
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external",
+                candidates=(
+                    _candidate(text="synthetic-fact-first"),
+                    _candidate(text="synthetic-fact-second"),
+                ),
+                provider_status="ok",
+                diagnostics={"count": 2},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result.index("synthetic-fact-first") < result.index("synthetic-fact-second")
+        # Legacy prefetch() must never be called on the structured path.
+        assert provider.prefetch_queries == []
+
+    # -- 3. Structured empty-ok -> "" AND legacy prefetch NOT called ---------
+
+    def test_structured_empty_ok_never_falls_back_to_legacy(self):
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external", candidates=(), provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        provider._prefetch_result = "LEGACY TEXT MUST NOT APPEAR"
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result == ""
+        assert provider.prefetch_queries == []  # legacy prefetch() never called
+
+    # -- 4. Structured error/timeout status -> "" and no legacy fallback -----
+
+    @pytest.mark.parametrize("status", ["error", "timeout"])
+    def test_structured_error_or_timeout_status_never_falls_back(self, status):
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external",
+                candidates=(_candidate(text="should never surface"),),
+                provider_status=status,
+                diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        provider._prefetch_result = "LEGACY TEXT MUST NOT APPEAR"
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result == ""
+        assert provider.prefetch_queries == []
+
+    # -- 5. Builtin provider byte-identical + outside the budget -------------
+
+    def test_builtin_provider_output_is_outside_the_budget(self):
+        mgr = MemoryManager(max_items=8, max_chars=6000)
+        builtin = FakeMemoryProvider("builtin")
+        # Bigger than max_chars on its own — must survive whole because the
+        # builtin path never goes through apply_budget.
+        builtin._prefetch_result = "B" * 10000
+        mgr.add_provider(builtin)
+
+        result = mgr.prefetch_all("query")
+        assert result == "B" * 10000
+        assert len(result) > mgr._max_chars
+
+    def test_builtin_provider_prefetch_all_byte_identical(self):
+        """Pre-existing behavior (test_prefetch_merges_results) still holds."""
+        mgr = MemoryManager()
+        p1 = FakeMemoryProvider("builtin")
+        p1._prefetch_result = "Memory from builtin"
+        p2 = FakeMemoryProvider("external")
+        p2._prefetch_result = "Memory from external"
+        mgr.add_provider(p1)
+        mgr.add_provider(p2)
+
+        result = mgr.prefetch_all("what do you know?")
+        assert "Memory from builtin" in result
+        assert "Memory from external" in result
+        assert p1.prefetch_queries == ["what do you know?"]
+        assert p2.prefetch_queries == ["what do you know?"]
+
+    # -- 6. Timeout/stuck-thread map bounds the structured path too ---------
+
+    def test_structured_provider_timeout_then_skipped_while_stuck(self):
+        mgr = MemoryManager(external_prefetch_timeout=0.01)
+        builtin = FakeMemoryProvider("builtin")
+        builtin._prefetch_result = "builtin memory"
+        external = BlockingStructuredProvider("hy-memory")
+        mgr.add_provider(builtin)
+        mgr.add_provider(external)
+
+        started = time.monotonic()
+        result = mgr.prefetch_all("query")
+        elapsed = time.monotonic() - started
+
+        assert result == "builtin memory"
+        assert elapsed < 0.5
+        assert external.started.wait(timeout=1.0)
+        assert len(external.structured_requests) == 1
+
+        # Next turn: still stuck (release not set yet) -> skipped, no new call.
+        started = time.monotonic()
+        result = mgr.prefetch_all("query 2")
+        elapsed = time.monotonic() - started
+        assert result == "builtin memory"
+        assert elapsed < 0.2
+        assert len(external.structured_requests) == 1
+
+        external.release.set()
+        deadline = time.monotonic() + 1.0
+        while (
+            external.name in mgr._external_prefetch_threads
+            and mgr._external_prefetch_threads[external.name].is_alive()
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        # Third turn: the stuck call has returned; a fresh call is made.
+        result = mgr.prefetch_all("query 3")
+        assert len(external.structured_requests) == 2
+        assert external.name not in mgr._external_prefetch_threads
+
+    # -- 7. session_id / turn_number reach the provider ----------------------
+
+    def test_session_id_and_turn_number_flow_into_prefetch_request(self):
+        captured = {}
+
+        def _make_batch(request):
+            captured["request"] = request
+            return PrefetchBatch(
+                provider="external", candidates=(), provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("query", session_id="sess-42", turn_number=7)
+
+        request = captured["request"]
+        assert isinstance(request, PrefetchRequest)
+        assert request.session_id == "sess-42"
+        assert request.turn_number == 7
+        assert request.query == "query"
+
+    def test_runtime_context_bound_at_initialize_all_reaches_request(self):
+        captured = {}
+
+        def _make_batch(request):
+            captured["request"] = request
+            return PrefetchBatch(
+                provider="external", candidates=(), provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager()
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+        mgr.initialize_all(
+            session_id="sess-1",
+            platform="telegram",
+            agent_identity="coder",
+            agent_workspace="hermes",
+        )
+
+        mgr.prefetch_all("query", session_id="sess-1", turn_number=1)
+
+        request = captured["request"]
+        assert request.platform == "telegram"
+        assert request.agent_identity == "coder"
+        assert request.agent_workspace == "hermes"
+        # project_id/repo_id were never supplied -> stay None, fail closed.
+        assert request.project_id is None
+        assert request.repo_id is None
+
+    # -- 8. Non-string message -> recall skipped -----------------------------
+
+    def test_non_string_query_is_not_attempted(self):
+        """prefetch_all only accepts str; turn_context is what converts a
+        non-string user message to "" before calling it (see
+        tests/agent/test_turn_context.py for that call-site coverage)."""
+        mgr = MemoryManager()
+        provider = FakeMemoryProvider("external")
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("")
+        assert result == ""
+        assert provider.prefetch_queries == []
+
+    # -- 10. Budget: 20 candidates across sections -> <= 8 items, <= 6000 chars
+
+    def test_budget_caps_twenty_structured_candidates(self):
+        def _make_batch(request):
+            candidates = tuple(
+                _candidate(text=f"synthetic-fact-{i}: some recalled detail")
+                for i in range(20)
+            )
+            return PrefetchBatch(
+                provider="external", candidates=candidates, provider_status="ok", diagnostics={},
+            )
+
+        mgr = MemoryManager(max_items=8, max_chars=6000)
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result.count("synthetic-fact-") <= 8
+        assert len(result) <= 6000
+
+    def test_budget_truncates_oversized_legacy_blob(self):
+        mgr = MemoryManager(max_items=8, max_chars=6000)
+        provider = FakeMemoryProvider("external")
+        provider._prefetch_result = "L" * 10000
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("query")
+        assert result == "L" * 6000
+
+
+class TestPhase3PassBGate:
+    """Phase 3 Pass B — shadow-gate wiring, metrics sink, gate-mode rendering.
+
+    Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+    "Phase 3 — Supermemory structured conversion and shadow gate" + "6.
+    Rendering and budget". Pure evaluator/intent-parser fixtures live in
+    tests/agent/test_memory_gate.py; this class covers the MANAGER's
+    gate-mode branching, injection parity, and the sanitized metrics sink.
+    """
+
+    LEGACY_TEXT = "## Relevant Memories\n- synthetic recalled fact about dark mode"
+
+    _METRICS_EVENT_ALLOWLIST = {
+        "ts", "policy_id", "placement_policy_id", "gate_mode", "intent",
+        "candidates", "admitted", "rejected_by_reason", "abstained",
+        "budget_excluded", "gate_latency_ms", "profile_strings", "malformed",
+    }
+
+    @staticmethod
+    def _shadow_batch_factory(*, legacy_text=None, candidates=None,
+                               profile_strings=2, malformed_rows=1):
+        legacy = TestPhase3PassBGate.LEGACY_TEXT if legacy_text is None else legacy_text
+        cands = candidates if candidates is not None else (
+            _candidate(text="synthetic-candidate-text", item_id="cand-1"),
+        )
+
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external",
+                candidates=cands,
+                provider_status="ok",
+                diagnostics={"profile_strings": profile_strings, "malformed_rows": malformed_rows},
+                legacy_text=legacy,
+            )
+
+        return _make_batch
+
+    # -- gate_mode constructor validation --------------------------------------
+
+    def test_invalid_gate_mode_raises(self):
+        with pytest.raises(ValueError):
+            MemoryManager(gate_mode="bogus")
+
+    # -- shadow: injection parity ----------------------------------------------
+
+    def test_shadow_injects_legacy_text_byte_identical(self, tmp_path):
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(tmp_path / "metrics"))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("what am I working on?")
+        assert result == self.LEGACY_TEXT
+
+    def test_shadow_evaluator_ran_and_wrote_one_metrics_event(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        metrics_path = metrics_dir / "memory-gate.jsonl"
+        assert metrics_path.exists()
+        lines = metrics_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 1
+        event = json.loads(lines[0])
+        assert event["gate_mode"] == "shadow"
+        assert event["candidates"] == 1
+        assert event["profile_strings"] == 2
+        assert event["malformed"] == 1
+
+    def test_shadow_causes_zero_provider_writes(self, tmp_path):
+        """No add_memory/sync/write side effect — shadow only reads and evaluates."""
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(tmp_path / "metrics"))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        assert provider.memory_writes == []
+        assert provider.synced_turns == []
+
+    # -- shadow: metrics file discipline ---------------------------------------
+
+    def test_shadow_metrics_file_permissions(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        metrics_path = metrics_dir / "memory-gate.jsonl"
+        assert stat.S_IMODE(metrics_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(metrics_path.stat().st_mode) == 0o600
+
+    def test_shadow_metrics_event_keys_exactly_the_allowlist(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        event = json.loads(
+            (metrics_dir / "memory-gate.jsonl").read_text(encoding="utf-8").strip()
+        )
+        assert set(event.keys()) == self._METRICS_EVENT_ALLOWLIST
+
+    def test_shadow_metrics_file_contains_no_fixture_memory_or_query_text_or_ids(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        secret_query = "what does SECRET-QUERY-MARKER mean?"
+        secret_candidate_text = "SECRET-MEMORY-TEXT-MARKER"
+        secret_item_id = "SECRET-ITEM-ID-MARKER"
+        batch_factory = self._shadow_batch_factory(
+            legacy_text="## Relevant Memories\n- " + secret_candidate_text,
+            candidates=(_candidate(text=secret_candidate_text, item_id=secret_item_id),),
+        )
+        provider = StructuredMemoryProvider("external", batch_factory=batch_factory)
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all(secret_query)
+
+        raw = (metrics_dir / "memory-gate.jsonl").read_text(encoding="utf-8")
+        assert secret_query not in raw
+        assert secret_candidate_text not in raw
+        assert secret_item_id not in raw
+
+    # -- off: evaluator never runs ----------------------------------------------
+
+    def test_off_gate_mode_never_calls_evaluator(self, monkeypatch):
+        import agent.memory_manager as memory_manager_module
+
+        called = {"classify": False, "evaluate": False}
+
+        def _spy_classify(*args, **kwargs):
+            called["classify"] = True
+            return "current"
+
+        def _spy_evaluate(*args, **kwargs):
+            called["evaluate"] = True
+            return ()
+
+        monkeypatch.setattr(memory_manager_module, "classify_intent", _spy_classify)
+        monkeypatch.setattr(memory_manager_module, "evaluate_candidates", _spy_evaluate)
+
+        mgr = MemoryManager(gate_mode="off")
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        assert called == {"classify": False, "evaluate": False}
+
+    # -- enforce: admitted-only rendering + sensitive_value abstention ----------
+
+    def test_enforce_renders_only_admitted_candidates(self):
+        admitted = _candidate(
+            item_id="admit-me", source_system="supermemory", source_ref="mem-1",
+            source_hash="hash-1", observed_at=datetime(2026, 1, 1),
+            scope_kind="cross_agent", authority="advisory_recall",
+            currentness="current_verified", lifecycle_status="active",
+            sensitivity="normal", section_kind="semantic_recall", similarity=0.9,
+            text="synthetic-admitted-fact",
+        )
+        rejected = _candidate(
+            item_id="reject-me", text="should never surface",
+            source_system="supermemory", source_ref="mem-2", source_hash="hash-2",
+            observed_at=datetime(2026, 1, 1), scope_kind="cross_agent",
+            authority="advisory_recall", currentness="expired", lifecycle_status="active",
+            sensitivity="normal", section_kind="semantic_recall", similarity=0.1,
+        )
+
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external", candidates=(rejected, admitted),
+                provider_status="ok", diagnostics={},
+                legacy_text="LEGACY TEXT MUST NOT APPEAR",
+            )
+
+        mgr = MemoryManager(gate_mode="enforce")
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("what is the current status?")
+        assert "synthetic-admitted-fact" in result
+        assert "should never surface" not in result
+        assert "LEGACY TEXT MUST NOT APPEAR" not in result
+
+    def test_enforce_sensitive_value_request_injects_empty(self):
+        candidate = _candidate(
+            item_id="c1", source_system="supermemory", source_ref="mem-1",
+            source_hash="hash-1", observed_at=datetime(2026, 1, 1),
+            scope_kind="cross_agent", authority="advisory_recall",
+            currentness="current_verified", lifecycle_status="active",
+            sensitivity="normal", section_kind="semantic_recall", similarity=0.9,
+        )
+
+        def _make_batch(request):
+            return PrefetchBatch(
+                provider="external", candidates=(candidate,), provider_status="ok",
+                diagnostics={}, legacy_text="LEGACY TEXT MUST NOT APPEAR",
+            )
+
+        mgr = MemoryManager(gate_mode="enforce")
+        provider = StructuredMemoryProvider("external", batch_factory=_make_batch)
+        mgr.add_provider(provider)
+
+        result = mgr.prefetch_all("what's my supabase api key")
+        assert result == ""
+
+    # -- metrics: rotation + retention -------------------------------------------
+
+    def test_metrics_rotates_when_oversized_and_prunes_old_rotated_files(self, tmp_path):
+        metrics_dir = tmp_path / "metrics"
+        metrics_dir.mkdir()
+        metrics_path = metrics_dir / "memory-gate.jsonl"
+        metrics_path.write_bytes(b"x" * (6 * 1024 * 1024))
+
+        old_rotated = metrics_dir / "memory-gate-1.jsonl"
+        old_rotated.write_text("old\n", encoding="utf-8")
+        old_mtime = time.time() - (40 * 86400)
+        os.utime(old_rotated, (old_mtime, old_mtime))
+
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        mgr.prefetch_all("what am I working on?")
+
+        # The pre-seeded old rotated file (>30 days) was pruned; the oversized
+        # original was rotated aside (into memory-gate-2.jsonl, since -1 was
+        # occupied) and a fresh, small memory-gate.jsonl now holds the write.
+        assert not old_rotated.exists()
+        assert metrics_path.exists()
+        assert metrics_path.stat().st_size < (6 * 1024 * 1024)
+        assert (metrics_dir / "memory-gate-2.jsonl").exists()
+
+    # -- metrics: write failure never breaks the turn ----------------------------
+
+    def test_metrics_write_failure_does_not_raise_or_block_turn(self, tmp_path, monkeypatch):
+        metrics_dir = tmp_path / "metrics"
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(metrics_dir))
+        provider = StructuredMemoryProvider("external", batch_factory=self._shadow_batch_factory())
+        mgr.add_provider(provider)
+
+        def _boom(*args, **kwargs):
+            raise OSError("simulated unwritable metrics dir")
+
+        monkeypatch.setattr(mgr, "_append_gate_metrics_line", _boom)
+
+        result = mgr.prefetch_all("what am I working on?")
+        assert result == self.LEGACY_TEXT  # turn proceeded normally despite the metrics failure
+        assert not metrics_dir.exists()  # mkdir happens inside the patched-out method
 
 
 class TestPluginMemoryDiscovery:
@@ -1646,3 +2228,20 @@ class TestMemoryInjectionRejectsMalformedSchema:
         names = {t["function"]["name"] for t in agent.tools}
         assert names == {"good_tool"}
         assert agent.valid_tool_names == {"good_tool"}
+
+
+def test_metrics_sink_off_writes_no_file(tmp_path):
+    """metrics_sink wiring fix: 'off' and 'log' sinks never touch disk."""
+    from agent.memory_manager import MemoryManager
+
+    for sink in ("off", "log"):
+        mgr = MemoryManager(gate_mode="shadow", metrics_dir=str(tmp_path / sink), metrics_sink=sink)
+        mgr._write_gate_metrics(
+            intent="current", decisions=(), latency_ms=1.0,
+            budget_excluded=0, profile_strings=0, malformed=0,
+        )
+        assert not (tmp_path / sink).exists()
+
+    import pytest as _pytest
+    with _pytest.raises(ValueError):
+        MemoryManager(metrics_sink="bogus")

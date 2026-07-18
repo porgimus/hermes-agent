@@ -6,12 +6,14 @@ explicit memory tools, cleaned turn capture, and session-end conversation ingest
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import re
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,8 +33,131 @@ _VALID_SEARCH_MODES = ("hybrid", "memories", "documents")
 _DEFAULT_API_TIMEOUT = 5.0
 _MIN_CAPTURE_LENGTH = 10
 _MAX_ENTITY_CONTEXT_LENGTH = 1500
-_CONVERSATIONS_URL = "https://api.supermemory.ai/v4/conversations"
+_DEFAULT_BASE_URL = "https://api.supermemory.ai"
+_DEFAULT_TOOLS_MODE = "legacy"
+_VALID_TOOLS_MODES = ("legacy", "off")
+_DEFAULT_PROFILE_MODE = "preferences_only"
+_VALID_PROFILE_MODES = ("legacy", "preferences_only", "off")
 _API_KEY_URL = "http://app.supermemory.ai/integrations?connect=hermes"
+_CLOUD_HOST = urllib.parse.urlsplit(_DEFAULT_BASE_URL).hostname or "api.supermemory.ai"
+_LOOPBACK_LITERAL_HOSTNAMES = {"localhost"}
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    """True only if hostname is LITERALLY a loopback name/IP.
+
+    Never resolves DNS — a hostname that merely *resolves* to loopback (a
+    DNS-rebinding vector) must never qualify here.
+    """
+    if hostname in _LOOPBACK_LITERAL_HOSTNAMES:
+        return True
+    if "%" in hostname:
+        # Zone-scoped literals like ::1%eth0 are not exploitable (still ::1)
+        # but have no legitimate use as a base URL; reject for strictness.
+        return False
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        # e.g. ::ffff:127.0.0.1 — ipaddress.is_loopback surprisingly treats
+        # this as loopback too, but it's a distinct routable IPv6
+        # representation and a known SSRF/guard-bypass vector across HTTP
+        # libraries that disagree on how to handle it. Reject explicitly.
+        return False
+    return ip.is_loopback
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    try:
+        hostname = urllib.parse.urlsplit(origin).hostname or ""
+    except ValueError:
+        return False
+    return _is_loopback_host(hostname)
+
+
+def _validate_base_url(raw: str) -> str:
+    """Enforce the Supermemory egress destination policy.
+
+    Accepts exactly:
+      - the official cloud origin: https://api.supermemory.ai (no explicit
+        port other than 443); or
+      - a loopback origin: http or https, any port, where the host is
+        LITERALLY "localhost", a 127.0.0.0/8 IPv4 literal, or ::1 / [::1].
+
+    Root-only, always: path empty or "/", no query, no fragment, no
+    embedded credentials (user:pass@), no whitespace, ASCII hosts only (any
+    non-ASCII or "xn--" punycode host is rejected — kills homograph
+    lookalikes of the cloud host).
+
+    Raises ValueError with a descriptive message on any violation. Never
+    silently falls back to the cloud default — an invalid override must fail
+    loudly, not become surprise cloud egress from a typo. Returns the
+    normalized origin "scheme://host[:port]" with no trailing slash.
+    """
+    text = raw or ""
+    if not text.strip() or any(ch.isspace() for ch in text):
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (empty or contains whitespace): {raw!r}")
+
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL: {raw!r}") from exc
+
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL scheme (must be http/https): {raw!r}")
+    if parts.username or parts.password:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (embedded credentials not allowed): {raw!r}")
+    if parts.query or parts.fragment:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (must be a root origin, no query/fragment): {raw!r}")
+    if parts.path not in ("", "/"):
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (must be a root origin, no path): {raw!r}")
+
+    try:
+        raw_host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (bad host/port): {raw!r}") from exc
+    if not raw_host:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (missing host): {raw!r}")
+
+    try:
+        raw_host.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (non-ASCII host not allowed): {raw!r}") from exc
+    if raw_host.startswith("xn--") or ".xn--" in raw_host:
+        raise ValueError(f"Invalid SUPERMEMORY_BASE_URL (punycode host not allowed): {raw!r}")
+
+    if scheme == "https" and raw_host == _CLOUD_HOST and port in (None, 443):
+        return f"https://{_CLOUD_HOST}"
+
+    if _is_loopback_host(raw_host):
+        host_repr = f"[{raw_host}]" if ":" in raw_host else raw_host
+        origin = f"{scheme}://{host_repr}"
+        if port is not None:
+            origin += f":{port}"
+        return origin
+
+    raise ValueError(
+        f"Invalid SUPERMEMORY_BASE_URL (destination not allowed — only "
+        f"{_CLOUD_HOST} or a loopback host is permitted): {raw!r}"
+    )
+
+
+def _resolve_base_url() -> str:
+    # Mirror the SDK's SUPERMEMORY_BASE_URL fallback so every request path,
+    # including the raw conversations ingest, targets the same server.
+    # Empty/unset resolves to the cloud default without validation (upstream-
+    # compatible behavior). Any explicit override is validated against the
+    # destination policy above and must fail loudly (ValueError) rather than
+    # silently falling back to cloud egress on a typo'd value.
+    raw = os.environ.get("SUPERMEMORY_BASE_URL", "").strip()
+    if not raw:
+        return _DEFAULT_BASE_URL
+    return _validate_base_url(raw)
+
+
 _TRIVIAL_RE = re.compile(
     r"^(ok|okay|thanks|thank you|got it|sure|yes|no|yep|nope|k|ty|thx|np)\.?$",
     re.IGNORECASE,
@@ -42,6 +167,18 @@ _CONTEXT_STRIP_RE = re.compile(
 )
 _CONTAINERS_STRIP_RE = re.compile(
     r"<supermemory-containers>[\s\S]*?</supermemory-containers>\s*", re.DOTALL
+)
+# Mirror core's memory_manager fence/note patterns (kept local so the plugin
+# stays self-contained): used by _clean_text_for_capture to keep echoed
+# recall context out of captured conversations.
+_MEMORY_CONTEXT_SPAN_STRIP_RE = re.compile(
+    r"<\s*memory-context\s*>[\s\S]*?<\s*/\s*memory-context\s*>\s*", re.IGNORECASE
+)
+_MEMORY_CONTEXT_TAG_STRIP_RE = re.compile(r"<\s*/?\s*memory-context\s*>", re.IGNORECASE)
+_MEMORY_NOTE_STRIP_RE = re.compile(
+    r"\[System\s+note:\s*The\s+following\s+is\s+recalled\s+(?:external\s+)?"
+    r"memory\s+context,\s*NOT\s+new\s+user\s+input\.[^\]]*\]\s*",
+    re.IGNORECASE,
 )
 _DEFAULT_ENTITY_CONTEXT = (
     "User-assistant conversation. Format: [role: user]...[user:end] and "
@@ -65,9 +202,18 @@ def _default_config() -> dict:
         "search_mode": _DEFAULT_SEARCH_MODE,
         "entity_context": _DEFAULT_ENTITY_CONTEXT,
         "api_timeout": _DEFAULT_API_TIMEOUT,
+        "require_local_base_url": False,
         "enable_custom_container_tags": False,
         "custom_containers": [],
         "custom_container_instructions": "",
+        # Phase 3 Pass B — provider-local tools_mode (plan §Phase 3 task 6):
+        # "legacy" keeps supermemory_store/search/forget/profile exposed as
+        # model-facing tools (pre-gate compatibility); "off" hides them
+        # entirely (get_tool_schemas() -> [], handle_tool_call() -> error).
+        # This is a DIFFERENT setting from hermes_cli config.py's
+        # memory.tools_mode (config.yaml, deploy-wide) — see the Phase 3B
+        # report for why the two are intentionally not wired together yet.
+        "tools_mode": _DEFAULT_TOOLS_MODE,
     }
 
 
@@ -129,6 +275,7 @@ def _load_supermemory_config(hermes_home: str) -> dict:
         config["api_timeout"] = max(0.5, min(15.0, float(config.get("api_timeout", _DEFAULT_API_TIMEOUT))))
     except Exception:
         config["api_timeout"] = _DEFAULT_API_TIMEOUT
+    config["require_local_base_url"] = _as_bool(config.get("require_local_base_url"), False)
 
     # Multi-container support
     config["enable_custom_container_tags"] = _as_bool(config.get("enable_custom_container_tags"), False)
@@ -138,6 +285,9 @@ def _load_supermemory_config(hermes_home: str) -> dict:
     else:
         config["custom_containers"] = []
     config["custom_container_instructions"] = str(config.get("custom_container_instructions", "")).strip()
+
+    raw_tools_mode = str(config.get("tools_mode", _DEFAULT_TOOLS_MODE)).strip().lower()
+    config["tools_mode"] = raw_tools_mode if raw_tools_mode in _VALID_TOOLS_MODES else _DEFAULT_TOOLS_MODE
 
     return config
 
@@ -244,17 +394,29 @@ def _format_prefetch_context(static_facts: list, dynamic_facts: list, search_res
     if not sections:
         return ""
 
-    intro = (
-        "The following is background context from long-term memory. Use it silently when relevant. "
-        "Do not force memories into the conversation."
-    )
-    body = "\n\n".join(sections)
-    return f"<supermemory-context>\n{intro}\n\n{body}\n</supermemory-context>"
+    # Phase 1 — advisory external-memory fence: no longer wraps this in its
+    # own <supermemory-context> envelope or intro line. Core's
+    # build_memory_context_block() now supplies the single fence
+    # (<memory-context>) and the single advisory system note — this plugin
+    # just returns the bare sections text as the payload of that one
+    # envelope, instead of stacking a second, differently-worded trust
+    # surface inside it (the old double-wrapper characterized in Phase 0).
+    return "\n\n".join(sections)
 
 
 def _clean_text_for_capture(text: str) -> str:
     text = _CONTEXT_STRIP_RE.sub("", text or "")
     text = _CONTAINERS_STRIP_RE.sub("", text)
+    # Phase 1 regression guard: since the plugin no longer wraps its prefetch
+    # payload in <supermemory-context>, an assistant that echoes the injected
+    # block verbatim would otherwise carry the recalled payload — bare inside
+    # core's <memory-context> fence — straight into capture, re-ingesting
+    # recalled (possibly stale or sensitive) memory as if it were new
+    # conversation. Strip core's fence spans, stray fence tags, and any
+    # recalled-memory system-note line from captured text too.
+    text = _MEMORY_CONTEXT_SPAN_STRIP_RE.sub("", text)
+    text = _MEMORY_CONTEXT_TAG_STRIP_RE.sub("", text)
+    text = _MEMORY_NOTE_STRIP_RE.sub("", text)
     return text.strip()
 
 
@@ -262,8 +424,32 @@ def _is_trivial_message(text: str) -> bool:
     return bool(_TRIVIAL_RE.match((text or "").strip()))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect. Any 3xx response becomes an HTTPError,
+    which the caller's existing except/logging path treats as an ingest
+    failure — it is never chased to a second, attacker- or
+    misconfiguration-controlled destination (the bearer token is attached
+    to the original request only).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_ingest_opener() -> urllib.request.OpenerDirector:
+    """Dedicated opener for the raw conversations ingest POST.
+
+    ``urllib.request.urlopen`` honors HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env
+    proxies and follows redirects by default — both are egress surfaces this
+    phase closes. ``ProxyHandler({})`` disables proxy honoring; ``_NoRedirect``
+    disables redirect following.
+    """
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 class _SupermemoryClient:
-    def __init__(self, api_key: str, timeout: float, container_tag: str, search_mode: str = "hybrid"):
+    def __init__(self, api_key: str, timeout: float, container_tag: str, search_mode: str = "hybrid",
+                 require_local_base_url: bool = False):
         # Lazy-install the supermemory SDK on demand. ensure() honors
         # security.allow_lazy_installs (default true) and, on a sealed Docker
         # venv, redirects the install to the durable target. On failure we
@@ -278,16 +464,37 @@ class _SupermemoryClient:
             pass
 
         from supermemory import Supermemory
+        import httpx
 
         self._api_key = api_key
         self._container_tag = container_tag
         self._search_mode = search_mode if search_mode in _VALID_SEARCH_MODES else _DEFAULT_SEARCH_MODE
         self._timeout = timeout
+        self._base_url = _resolve_base_url()
+        if require_local_base_url and not _is_loopback_origin(self._base_url):
+            # Deployment-required loopback (config, not hardcode): fail closed.
+            # Caller (initialize()) catches this and leaves the provider
+            # inactive — no recall, no capture, no egress at all.
+            raise ValueError(
+                "require_local_base_url is set but the resolved Supermemory "
+                f"base URL ({self._base_url}) is not a loopback origin; "
+                "refusing to activate the Supermemory provider."
+            )
+        self._opener = _build_ingest_opener()
         self._client = Supermemory(
             api_key=api_key,
+            base_url=self._base_url,
             timeout=timeout,
             max_retries=0,
             default_headers={"x-sm-source": "hermes"},
+            # trust_env=False / follow_redirects=False close the same
+            # proxy-honoring and redirect-following egress surfaces that
+            # _build_ingest_opener() closes for the raw conversations POST
+            # below, for every SDK-routed call (search, add_memory, profile,
+            # forget). Do not also set timeout= here — the SDK reconciles its
+            # own `timeout` argument against the http_client's per-request
+            # timeout; setting both would risk a silently-ignored conflict.
+            http_client=httpx.Client(trust_env=False, follow_redirects=False),
         )
 
     def _merge_metadata(self, metadata: Optional[dict]) -> dict:
@@ -388,7 +595,7 @@ class _SupermemoryClient:
             payload["metadata"] = self._merge_metadata(metadata)
 
         req = urllib.request.Request(
-            _CONVERSATIONS_URL,
+            f"{self._base_url}/v4/conversations",
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {self._api_key}",
@@ -397,7 +604,7 @@ class _SupermemoryClient:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self._timeout + 3):
+        with self._opener.open(req, timeout=self._timeout + 3):
             return
 
 
@@ -432,6 +639,7 @@ def _probe_supermemory_connection(api_key: str, hermes_home: str, *, identity: s
             timeout=config["api_timeout"],
             container_tag=status["container_tag"],
             search_mode=config["search_mode"],
+            require_local_base_url=config["require_local_base_url"],
         )
         profile = client.get_profile()
         facts = [
@@ -531,6 +739,7 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._search_mode = _DEFAULT_SEARCH_MODE
         self._entity_context = _DEFAULT_ENTITY_CONTEXT
         self._api_timeout = _DEFAULT_API_TIMEOUT
+        self._require_local_base_url = False
         self._hermes_home = ""
         self._write_enabled = True
         self._active = False
@@ -540,6 +749,10 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._custom_container_instructions = ""
         self._allowed_containers: List[str] = []
         self._session_turns: List[Dict[str, str]] = []
+        # Phase 3 Pass B — structured prefetch ABI.
+        self._tools_mode = _DEFAULT_TOOLS_MODE
+        self._structured_enabled = False
+        self._profile_mode = _DEFAULT_PROFILE_MODE
 
     @property
     def name(self) -> str:
@@ -645,10 +858,30 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._search_mode = self._config["search_mode"]
         self._entity_context = self._config["entity_context"]
         self._api_timeout = self._config["api_timeout"]
+        self._require_local_base_url = self._config["require_local_base_url"]
         self._enable_custom_containers = self._config["enable_custom_container_tags"]
         self._custom_containers = self._config["custom_containers"]
         self._custom_container_instructions = self._config["custom_container_instructions"]
         self._allowed_containers = [self._container_tag] + list(self._custom_containers)
+        self._tools_mode = self._config["tools_mode"]
+        # Cross-wire with deploy-wide memory.tools_mode (config.yaml),
+        # threaded through initialize kwargs by agent_init: most
+        # restrictive wins, so the config-validation rule "enforce
+        # requires tools_mode off" is mechanically meaningful — either
+        # setting turning tools off actually turns them off.
+        if str(kwargs.get("tools_mode", "")).strip().lower() == "off":
+            self._tools_mode = "off"
+
+        # Phase 3 Pass B — structured prefetch ABI, threaded from
+        # memory.prefetch.{structured,profile_mode} (config.yaml) via
+        # agent_init.py's MemoryManager.initialize_all(**_init_kwargs) ->
+        # provider.initialize(**kwargs). Config-gated: prefetch_structured()
+        # returns None (legacy path) whenever structured_prefetch is falsy.
+        self._structured_enabled = bool(kwargs.get("structured_prefetch", False))
+        _raw_profile_mode = str(kwargs.get("profile_mode") or _DEFAULT_PROFILE_MODE).strip().lower()
+        self._profile_mode = (
+            _raw_profile_mode if _raw_profile_mode in _VALID_PROFILE_MODES else _DEFAULT_PROFILE_MODE
+        )
 
         self._session_turns = []
 
@@ -663,8 +896,12 @@ class SupermemoryMemoryProvider(MemoryProvider):
                     timeout=self._api_timeout,
                     container_tag=self._container_tag,
                     search_mode=self._search_mode,
+                    require_local_base_url=self._require_local_base_url,
                 )
             except Exception:
+                # Fails closed: require_local_base_url violations (and any
+                # other construction failure) land here — provider stays
+                # inactive, so recall AND capture are both off, no egress.
                 logger.warning("Supermemory initialization failed", exc_info=True)
                 self._active = False
                 self._client = None
@@ -705,6 +942,153 @@ class SupermemoryMemoryProvider(MemoryProvider):
             logger.debug("Supermemory prefetch failed", exc_info=True)
             return ""
 
+    def prefetch_structured(self, request: "Any") -> "Optional[Any]":
+        """Structured (typed) prefetch — Phase 3 Pass B.
+
+        Plan: docs/plans/2026-07-17-governed-memory-compiler-recall-gate.md,
+        "Phase 3 — Supermemory structured conversion and shadow gate".
+
+        Config-gated: returns ``None`` (meaning "not implemented" per the
+        ABI — the manager falls back to the legacy ``prefetch()`` string
+        path) whenever ``memory.prefetch.structured`` is off. The plain
+        ``prefetch()`` method above is left byte-identical. This method
+        uses the SAME ``query[:200]`` truncation for its api call so that
+        ``legacy_text`` is structurally identical to legacy injection
+        (shadow parity); the full-query fix for the plan's
+        discriminator-loss defect is deferred to the enforce cutover.
+
+        Makes exactly ONE api round-trip — ``get_profile()``, the same
+        single call ``prefetch()`` makes — never a second call for search.
+        Exceptions are deliberately NOT caught here: they propagate to the
+        manager's existing bounded-call machinery
+        (``MemoryManager._run_bounded_provider_call``), which already maps
+        a raised exception to a non-fatal error-empty result for the turn
+        (mirrors ``prefetch()``'s own try/except, just one layer up).
+        """
+        if not self._structured_enabled:
+            return None
+
+        from agent.memory_recall import PrefetchBatch, normalize_candidate
+
+        query = (request.query or "").strip()
+        if not self._active or not self._auto_recall or not self._client or not query:
+            return PrefetchBatch(
+                provider=self.name,
+                candidates=(),
+                provider_status="ok",
+                diagnostics={"search_rows": 0, "malformed_rows": 0, "profile_strings": 0, "candidates": 0},
+                legacy_text="",
+            )
+
+        # SHADOW PARITY (adversarial review blocker fix): the API call uses
+        # the SAME truncated query the legacy prefetch() path uses — one
+        # call, one response, so legacy_text below is STRUCTURALLY
+        # byte-identical to what legacy would inject. The full-query
+        # improvement (the plan's query[:200] discriminator-loss defect) is
+        # deliberately DEFERRED to the enforce cutover, where legacy_text is
+        # unused; fixing it during shadow would make shadow inject different
+        # content than the legacy path for >200-char queries. Intent
+        # classification is unaffected (the manager classifies on the full
+        # request.query).
+        profile = self._client.get_profile(query=request.query[:200])
+
+        include_profile = self._turn_count <= 1 or (self._turn_count % self._profile_frequency == 0)
+        static_facts = profile.get("static") or [] if include_profile else []
+        dynamic_facts = profile.get("dynamic") or [] if include_profile else []
+        search_results = profile.get("search_results") or []
+
+        # legacy_text: byte-identical to what prefetch() would render from
+        # THIS SAME response (same include_profile cadence, same
+        # _format_prefetch_context call) — used ONLY for shadow-mode
+        # injection parity (agent.memory_recall.PrefetchBatch.legacy_text).
+        # Deliberately independent of self._profile_mode below: shadow
+        # injects what the legacy path actually would produce, not what
+        # structured candidate gating chose to keep.
+        legacy_text = _format_prefetch_context(
+            static_facts=static_facts,
+            dynamic_facts=dynamic_facts,
+            search_results=search_results,
+            max_results=self._max_recall_results,
+        )
+
+        candidates: List[Any] = []
+        search_rows = 0
+        malformed_rows = 0
+        for row in search_results:
+            search_rows += 1
+            if not isinstance(row, dict):
+                malformed_rows += 1
+                continue
+            item_id = row.get("id")
+            raw = {
+                "text": row.get("memory"),
+                "item_id": str(item_id) if item_id not in (None, "") else None,
+                "similarity": row.get("similarity"),
+                "section_kind": "semantic_recall",
+                "authority": "advisory_recall",
+                "sensitivity": "normal",
+                "lifecycle_status": "active",
+                # scope_kind / currentness intentionally omitted here —
+                # normalize_candidate() defaults both to "unknown"
+                # (fail-closed for this ungoverned corpus, per plan §Phase
+                # 3). observed_at/verified_at/expires_at are likewise never
+                # set from the row's createdAt/updatedAt — omitted rather
+                # than mapped, so normalize_candidate() defaults them to
+                # None (plan: "never invent fields from provider
+                # creation/update time").
+            }
+            candidate = normalize_candidate(self.name, raw)
+            if candidate is None:
+                malformed_rows += 1
+                continue
+            candidates.append(candidate)
+
+        # profile_mode gates which profile strings become profile_preference
+        # candidates on the structured (gated) path: "off" emits none;
+        # "legacy" promotes both static (persistent) and dynamic
+        # (recent-context) facts, matching prefetch()'s own inclusion;
+        # "preferences_only" (the config default) promotes only the
+        # persistent static facts, since dynamic/recent facts carry even
+        # less durability than the already metadata-poor static ones.
+        profile_strings_count = 0
+        if self._profile_mode != "off":
+            facts_for_candidates = (
+                list(static_facts) + list(dynamic_facts)
+                if self._profile_mode == "legacy"
+                else list(static_facts)
+            )
+            for fact in facts_for_candidates:
+                if not fact or not str(fact).strip():
+                    continue
+                raw = {
+                    "text": str(fact),
+                    "section_kind": "profile_preference",
+                    "authority": "advisory_recall",
+                    "sensitivity": "normal",
+                    "lifecycle_status": "active",
+                    # Provenance all None (metadata-poor by construction) —
+                    # every field left out of raw above defaults to None
+                    # via normalize_candidate().
+                }
+                candidate = normalize_candidate(self.name, raw)
+                if candidate is None:
+                    continue
+                candidates.append(candidate)
+                profile_strings_count += 1
+
+        return PrefetchBatch(
+            provider=self.name,
+            candidates=tuple(candidates),
+            provider_status="ok",
+            diagnostics={
+                "search_rows": search_rows,
+                "malformed_rows": malformed_rows,
+                "profile_strings": profile_strings_count,
+                "candidates": len(candidates),
+            },
+            legacy_text=legacy_text,
+        )
+
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
         if not self._active or not self._auto_capture or not self._write_enabled or not self._client:
             return
@@ -718,7 +1102,7 @@ class SupermemoryMemoryProvider(MemoryProvider):
         self._session_turns.append({"user": clean_user, "assistant": clean_assistant})
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
-        if not self._active or not self._write_enabled or not self._client or not self._session_id:
+        if not self._active or not self._auto_capture or not self._write_enabled or not self._client or not self._session_id:
             return
         cleaned = []
         for message in messages or []:
@@ -767,8 +1151,12 @@ class SupermemoryMemoryProvider(MemoryProvider):
         old_session_id = self._session_id
         old_turns = list(self._session_turns)
 
-        # Flush previous session via conversations ingest (with metadata)
-        if old_turns and old_session_id:
+        # Flush previous session via conversations ingest (with metadata).
+        # auto_capture gates the flush ONLY — session bookkeeping below (new
+        # session id, cleared buffer, reset turn count) must always run so a
+        # capture-disabled session never carries a stale buffer forward, and
+        # so a disabled session never leaks its turns via this path either.
+        if self._auto_capture and old_turns and old_session_id:
             messages: list[dict] = []
             for turn in old_turns:
                 if turn.get("user"):
@@ -819,7 +1207,9 @@ class SupermemoryMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         # Emergency fallback (crashes only). Buffer is cleared on normal on_session_end().
-        if self._active and self._write_enabled and self._client and self._session_turns and self._session_id:
+        # Gated on auto_capture too: if capture is off, the buffered turns are
+        # dropped here rather than ingested — that is the point.
+        if self._active and self._auto_capture and self._write_enabled and self._client and self._session_turns and self._session_id:
             logger.warning("Supermemory: Saving session via shutdown (session=%s, turns=%d)", self._session_id, len(self._session_turns))
 
             messages: list[dict] = []
@@ -870,6 +1260,13 @@ class SupermemoryMemoryProvider(MemoryProvider):
         return sanitized
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        # Phase 3 Pass B — tools_mode: "off" hides supermemory_* tools
+        # entirely (V1 requires this on the enforce canary until read tools
+        # go through the same normalized gate; "legacy" is compatible
+        # default behavior during shadow).
+        if self._tools_mode == "off":
+            return []
+
         def with_kebab_aliases(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             aliases = {
                 "supermemory_store": "supermemory-save",
@@ -997,6 +1394,8 @@ class SupermemoryMemoryProvider(MemoryProvider):
             return tool_error(f"Profile failed: {exc}")
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+        if self._tools_mode == "off":
+            return tool_error("Supermemory tools are disabled by config (tools_mode: off)")
         if not self._active or not self._client:
             return tool_error("Supermemory is not configured")
         aliases = {

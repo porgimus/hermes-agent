@@ -29,13 +29,18 @@ Optional hooks (override to opt in):
   on_memory_write(action, target, content, metadata=None) — mirror built-in memory writes
   on_delegation(task, result, **kwargs)  — parent-side observation of subagent work
   backup_paths() -> list[str]            — extra on-disk paths to include in `hermes backup`
+  prefetch_structured(request) -> PrefetchBatch | None — typed recall (Phase 2 ABI);
+    see agent/memory_recall.py and the method docstring for return-state semantics
 """
 
 from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:  # typing-only import — keeps this module import-light
+    from agent.memory_recall import PrefetchBatch, PrefetchRequest
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +109,27 @@ class MemoryProvider(ABC):
         per-session scoping can ignore it.
         """
         return ""
+
+    def prefetch_structured(self, request: "PrefetchRequest") -> "PrefetchBatch | None":
+        """Recall relevant context for the upcoming turn, typed (Phase 2 ABI).
+
+        Optional — the default implementation returns ``None``, meaning
+        this provider does not implement the structured ABI. Return-state
+        semantics (verbatim from the plan's "Backwards compatibility"
+        section — see ``docs/plans/2026-07-17-governed-memory-compiler-
+        recall-gate.md``, section 4):
+
+          - ``None`` means the provider does not implement the structured
+            ABI; the manager may use the legacy ``prefetch()`` string path.
+          - ``PrefetchBatch(candidates=(), provider_status="ok")`` means
+            structured retrieval succeeded with no candidates; do **not**
+            fall back to legacy.
+          - ``provider_status="error"`` or ``"timeout"`` means fail empty
+            for the turn; do **not** inject partial legacy text.
+          - Exceptions retain the existing non-fatal empty-context
+            behavior (the manager treats them the same as an error status).
+        """
+        return None
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         """Queue a background recall for the NEXT turn.

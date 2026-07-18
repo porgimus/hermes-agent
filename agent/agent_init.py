@@ -1455,7 +1455,13 @@ def init_agent(
             if _mem_provider_name and _mem_provider_name.strip():
                 from agent.memory_manager import MemoryManager as _MemoryManager
                 from plugins.memory import load_memory_provider as _load_mem
-                agent._memory_manager = _MemoryManager()
+                _mem_prefetch_cfg = mem_config.get("prefetch", {}) or {}
+                agent._memory_manager = _MemoryManager(
+                    max_items=_mem_prefetch_cfg.get("max_items", 8),
+                    max_chars=_mem_prefetch_cfg.get("max_chars", 6000),
+                    gate_mode=_mem_prefetch_cfg.get("gate_mode", "off"),
+                    metrics_sink=_mem_prefetch_cfg.get("metrics_sink", "private_jsonl"),
+                )
                 _mp = _load_mem(_mem_provider_name)
                 if _mp and _mp.is_available():
                     agent._memory_manager.add_provider(_mp)
@@ -1465,6 +1471,9 @@ def init_agent(
                         "platform": platform or "cli",
                         "hermes_home": str(get_hermes_home()),
                         "agent_context": "primary",
+                        "structured_prefetch": bool(_mem_prefetch_cfg.get("structured", False)),
+                        "profile_mode": _mem_prefetch_cfg.get("profile_mode", "preferences_only"),
+                        "tools_mode": mem_config.get("tools_mode", "legacy"),
                     }
                     if _init_kwargs["platform"] == "cli":
                         _init_kwargs["warning_callback"] = agent._emit_warning
