@@ -86,7 +86,7 @@ model couldn't produce valid JSON, `result.parsed` is `None` and
   credential pool, per-task aux overrides — every credential
   concept Hermes already has applies. The plugin never sees a
   token; the host attributes the call back through `result.audit`.
-* **Bounded.** Single sync or async call. No streaming, no tool
+* **Single completion.** Single sync or async call (not a hard wall-clock bound). No streaming, no tool
   loops, no conversation state to manage. State the input, get the
   result, return.
 * **Fail-closed trust.** A plugin you've never configured cannot
@@ -224,6 +224,7 @@ result = ctx.llm.complete(
     profile=None,          # optional, gated — explicit auth-profile name
     purpose="optional-audit-string",
     task=None,             # optional — a plugin-registered auxiliary slot
+    allow_fallback=True,   # False pins an explicitly configured provider/model
 )
 # → PluginLlmCompleteResult(text, provider, model, agent_id, usage, audit)
 ```
@@ -262,6 +263,7 @@ result = ctx.llm.complete_structured(
     profile=None,
     purpose=None,
     task=None,             # optional — a plugin-registered auxiliary slot
+    allow_fallback=True,   # False pins an explicitly configured provider/model
 )
 # → PluginLlmStructuredResult(text, provider, model, agent_id,
 #                             usage, parsed, content_type, audit)
@@ -323,6 +325,51 @@ it registered itself; unknown or foreign task names fail before provider
 invocation. `allow_task_override: true` is an explicit operator grant for
 using Hermes built-in auxiliary tasks; it does not permit another plugin's
 tasks. Omit `task=` (or use `"auto"`) to keep the active main provider/model.
+
+### Pinning a route without fallback
+
+All four methods accept the keyword `allow_fallback: bool = True`. Omission
+preserves normal host recovery. Set it to `False` when the prompt must not
+be sent to a different host-selected provider or model:
+
+```python
+result = ctx.llm.complete_structured(
+    instructions="Extract the review.",
+    input=[{"type": "text", "text": source_text}],
+    json_schema=REVIEW_SCHEMA,
+    task="private_review",  # registered by this plugin
+    allow_fallback=False,
+    timeout=20,
+)
+```
+
+The task must have an explicit provider and model, supplied by registration
+defaults or `auxiliary.private_review` configuration. Trusted `provider=` and
+`model=` arguments also work; existing override gates still apply. This flag
+needs no additional trust grant because it only removes recovery options.
+
+* An unresolved `auto` provider, missing/`auto` model, or bare `custom` provider
+  without an explicit task/call `base_url` raises `ValueError` before client
+  discovery. It does not silently borrow the main model. Normal route aliases
+  are resolved first; the resulting provider and model are then pinned.
+* An unavailable explicit route raises `RuntimeError` instead of trying a task
+  fallback chain, the main agent model, or auto-discovery. A client whose resolved
+  provider/model differs from the pin is rejected before prompt dispatch.
+* Request-model overrides in `extra_body` that conflict with the pin are rejected.
+  Use the provider's wire model identifier; compatibility substitutions are not
+  accepted in this mode.
+* Same-client transient transport retries and parameter-removal retries remain.
+  Recovery that rebuilds credentials, rotates the credential pool, heals a model,
+  or selects another provider is disabled. Initial credential selection still
+  uses the host's existing policy; this is not a new auth-profile selector.
+* This controls **Hermes routing**, not a remote service's internal serving policy.
+  Result attribution may still include the provider's reported model identifier.
+
+`timeout` remains **best-effort**, not a total wall-clock deadline: queueing,
+SDK retries, and blocked work may outlast it. No `total_timeout` parameter or
+new cancellation guarantee is provided. Do not mark a review completed merely
+because a call returned: check `content_type`, require/validate the schema, and
+apply your application's evidence and current-source checks before saving.
 
 ### Result attributes
 
@@ -450,9 +497,10 @@ don't have to:
   configured vision model automatically.
 * **Fallback chain.** If the user's primary provider 5xxs or 429s,
   the request goes through Hermes' usual aggregator-aware fallback
-  before it returns an error to the plugin.
+  before it returns an error to the plugin, unless `allow_fallback=False`.
 * **Timeout.** Honours your `timeout=` argument, falling back to
-  `auxiliary.<task>.timeout` config or the global aux default.
+  `auxiliary.<task>.timeout` config or the global aux default. This is best-effort,
+  not a total deadline or a guarantee that cancellation stops provider work.
 * **JSON shaping.** Sends `response_format` to the provider when
   you ask for JSON, then re-parses locally from a code-fenced
   response if the provider returned one.
